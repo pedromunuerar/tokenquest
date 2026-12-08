@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""~/.opencode/bin/opencode-sessions
+Lista sesiones de opencode con filtros de fecha y coste estimado (por modelo)
+y salidas en tabla, TSV, JSON, CSV o Excel.
+
+Lee directamente de la base de datos de opencode (SQLite):
+  ${OPENCODE_DATA_DIR:-$XDG_DATA_HOME/opencode:-~/.local/share/opencode}/opencode.db
+"""
+
+import argparse
+import csv
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta
+
+# --- Localizar la base de datos ---
+def data_dir() -> str:
+    if os.environ.get("OPENCODE_DATA_DIR"):
+        return os.environ["OPENCODE_DATA_DIR"]
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return os.path.join(xdg, "opencode")
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "opencode")
+
+
+DB_PATH = os.path.join(data_dir(), "opencode.db")
+
+# --- Colores ANSI ---
+RESET = "\033[0m"
+DIM = "\033[2m"
+BOLD = "\033[1m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog=os.path.basename(argv[0]),
+        description="Lista sesiones de opencode con filtros de fecha y coste.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+Filtros de fecha (por defecto: hoy):
+  --today              Solo hoy
+  --since-days N       Últimos N días
+  --since YYYY-MM-DD   Desde fecha
+  --until YYYY-MM-DD   Hasta fecha
+  --last N             Las N sesiones más recientes
+  --all                Todas las sesiones
+
+Otros filtros:
+  --project NOMBRE     Solo ese proyecto (subcadena del directorio)
+
+Formato de salida (por defecto: tabla):
+  --raw                TSV crudo
+  --json               JSON
+  --csv                CSV
+  --excel              Excel (.xlsx; requiere python3 + openpyxl)
+  --out FICHERO        Fichero de salida (csv/excel)
+
+Ejemplos:
+  %(prog)s                                   # hoy (tabla)
+  %(prog)s --since-days 7                    # últimos 7 días
+  %(prog)s --last 10                         # 10 sesiones más recientes
+  %(prog)s --all --excel                     # todas, a exports/
+  %(prog)s --since 2026-12-01 --until 2026-12-05
+""",
+    )
+    p.add_argument("--today", action="store_true")
+    p.add_argument("--since-days", type=int, metavar="N")
+    p.add_argument("--since", metavar="YYYY-MM-DD")
+    p.add_argument("--until", metavar="YYYY-MM-DD")
+    p.add_argument("--last", type=int, metavar="N")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--project", metavar="NOMBRE", default="")
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument("--raw", action="store_true")
+    fmt.add_argument("--json", action="store_true")
+    fmt.add_argument("--csv", action="store_true")
+    fmt.add_argument("--excel", action="store_true")
+    p.add_argument("--out", metavar="FICHERO")
+    return p.parse_args(argv[1:])
+
+
+def to_epoch_ms(s: str, end_of_day: bool = False) -> int:
+    dt = datetime.strptime(s, "%Y-%m-%d")
+    if end_of_day:
+        dt = dt + timedelta(days=1) - timedelta(seconds=1)
+    return int(dt.timestamp() * 1000)
+
+
+def build_where(args):
+    clauses = []
+    params = []
+    if not args.all and args.last is None:
+        if args.today or (not args.since and not args.until and not args.since_days):
+            since = until = datetime.now().strftime("%Y-%m-%d")
+        else:
+            since = args.since
+            until = args.until
+        if args.since_days is not None:
+            since = (datetime.now() - timedelta(days=args.since_days)).strftime(
+                "%Y-%m-%d"
+            )
+        if since:
+            clauses.append("s.time_created >= ?")
+            params.append(to_epoch_ms(since))
+        if until:
+            clauses.append("s.time_created <= ?")
+            params.append(to_epoch_ms(until, end_of_day=True))
+    if args.project:
+        clauses.append("s.directory LIKE ?")
+        params.append("%" + args.project + "%")
+    return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+
+AGG_SQL = """
+SELECT
+  s.id,
+  s.directory,
+  s.title,
+  s.model,
+  s.time_created,
+  s.time_updated,
+  COALESCE(SUM(CASE WHEN json_extract(m.data,'$.role')='assistant'
+                    THEN json_extract(m.data,'$.cost') END), 0) AS cost,
+  COALESCE(SUM(CASE WHEN json_extract(m.data,'$.role')='assistant'
+                    THEN json_extract(m.data,'$.tokens.input') END), 0) AS tokens_input,
+  COALESCE(SUM(CASE WHEN json_extract(m.data,'$.role')='assistant'
+                    THEN json_extract(m.data,'$.tokens.output') END), 0) AS tokens_output,
+  COALESCE(SUM(CASE WHEN json_extract(m.data,'$.role')='assistant'
+                    THEN json_extract(m.data,'$.tokens.reasoning') END), 0) AS tokens_reasoning,
+  COALESCE(SUM(CASE WHEN json_extract(m.data,'$.role')='assistant'
+                    THEN json_extract(m.data,'$.tokens.cache.read') END), 0) AS tokens_cache_read,
+  COALESCE(SUM(CASE WHEN json_extract(m.data,'$.role')='assistant'
+                    THEN json_extract(m.data,'$.tokens.cache.write') END), 0) AS tokens_cache_write,
+  COALESCE(SUM(CASE WHEN json_extract(m.data,'$.role')='assistant'
+                    THEN json_extract(m.data,'$.tokens.total') END), 0) AS tokens_total,
+  (SELECT COALESCE(json_extract(m2.data,'$.providerID'),'') || '/' ||
+          COALESCE(json_extract(m2.data,'$.modelID'),'')
+     FROM message m2
+    WHERE m2.session_id = s.id
+      AND json_extract(m2.data,'$.role')='assistant'
+      AND json_extract(m2.data,'$.modelID') IS NOT NULL
+    LIMIT 1) AS msg_model
+FROM session s
+LEFT JOIN message m ON m.session_id = s.id
+{where}
+GROUP BY s.id
+ORDER BY s.time_created DESC
+"""
+
+
+def model_label(session_model, directory):
+    if not session_model:
+        return "unknown"
+    try:
+        m = json.loads(session_model)
+        prov = m.get("providerID") or ""
+        mid = m.get("id") or m.get("modelID") or ""
+        return (prov + "/" + mid) if prov else mid
+    except (ValueError, TypeError):
+        return str(session_model)
+
+
+def collect(args):
+    if not os.path.isfile(DB_PATH):
+        print(f"No existe la base de datos: {DB_PATH}", file=sys.stderr)
+        sys.exit(1)
+
+    where, params = build_where(args)
+    sql = AGG_SQL.format(where=where)
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    except sqlite3.Error as e:
+        print(f"Error abriendo la base de datos: {e}", file=sys.stderr)
+        sys.exit(1)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error as e:
+        print(f"Error consultando la base de datos: {e}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        conn.close()
+
+    if args.last is not None:
+        rows = rows[: args.last]
+
+    data = []
+    for r in rows:
+        inp = r["tokens_input"] or 0
+        cc = r["tokens_cache_write"] or 0
+        cr = r["tokens_cache_read"] or 0
+        out = r["tokens_output"] or 0
+        reason = r["tokens_reasoning"] or 0
+        total = inp + cc + cr + out
+        if total == 0 and not r["cost"]:
+            continue
+        dir_ = r["directory"] or ""
+        proj = os.path.basename(dir_.rstrip("/")) or dir_
+        ts = datetime.fromtimestamp((r["time_created"] or 0) / 1000).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        label = model_label(r["model"], dir_)
+        if label in ("", "unknown") and r["msg_model"]:
+            label = r["msg_model"]
+        data.append(
+            {
+                "session": (r["id"] or "")[:11],
+                "project": proj,
+                "hora": ts,
+                "modelo": label,
+                "input": int(inp),
+                "cache_write": int(cc),
+                "cache_read": int(cr),
+                "output": int(out),
+                "reasoning": int(reason),
+                "total": int(total),
+                "coste_usd": float(r["cost"] or 0),
+                "prompt": (r["title"] or "").replace("\n", " ")[:60],
+                "directorio": dir_,
+            }
+        )
+    data.sort(key=lambda x: x["coste_usd"], reverse=True)
+    return data
+
+
+FIELDS = [
+    "session",
+    "project",
+    "hora",
+    "modelo",
+    "input",
+    "cache_write",
+    "cache_read",
+    "output",
+    "reasoning",
+    "total",
+    "coste_usd",
+    "prompt",
+    "directorio",
+]
+
+
+def fmt_num(n) -> str:
+    return f"{int(n):,}".replace(",", ".")
+
+
+def print_table(data, args):
+    if args.all:
+        rango = "todas"
+    elif args.last is not None:
+        rango = f"últimas {args.last}"
+    elif args.since_days is not None:
+        rango = f"últimos {args.since_days} días"
+    elif args.today or (not args.since and not args.until):
+        rango = "hoy"
+    else:
+        rango = f"{args.since or '…'} → {args.until or 'hoy'}"
+
+    n = len(data)
+    total_cost = sum(d["coste_usd"] for d in data)
+    total_tok = sum(d["total"] for d in data)
+
+    print()
+    print(
+        f"{BOLD}Sesiones:{RESET} {n}   "
+        f"{DIM}Rango:{RESET} {rango}   "
+        f"{DIM}Coste total:{RESET} {total_cost:.4f}$   "
+        f"{DIM}Tokens:{RESET} {fmt_num(total_tok)}"
+    )
+    print()
+    print(
+        f"{BOLD}{'SESSION':<12} {'PROJECT':<24} {'HORA':<19} "
+        f"{'MODELO':<22} {'INPUT':>8} {'CACHE+':>9} {'CACHE~':>10} "
+        f"{'OUTPUT':>8} {'TOTAL':>10} {'COSTE':>9}  PROMPT{RESET}"
+    )
+    print(f"{DIM}{'─' * 170}{RESET}")
+
+    for d in data:
+        cost = d["coste_usd"]
+        if cost >= 5.0:
+            color = RED
+        elif cost >= 1.0:
+            color = YELLOW
+        else:
+            color = ""
+        print(
+            f"{color}"
+            f"{d['session']:<12} {d['project'][:24]:<24} {d['hora']:<19} "
+            f"{d['modelo'][:22]:<22} "
+            f"{fmt_num(d['input']):>8} {fmt_num(d['cache_write']):>9} "
+            f"{fmt_num(d['cache_read']):>10} {fmt_num(d['output']):>8} "
+            f"{fmt_num(d['total']):>10} "
+            f"{GREEN}{cost:>8.4f}${RESET}  {d['prompt']}"
+        )
+
+
+def print_raw(data):
+    print("\t".join(FIELDS))
+    for d in data:
+        print("\t".join(str(d[f]) for f in FIELDS))
+
+
+def print_json(data):
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def print_csv(data, out):
+    if out:
+        parent = os.path.dirname(out)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    fh = open(out, "w", newline="", encoding="utf-8") if out else sys.stdout
+    try:
+        w = csv.DictWriter(fh, fieldnames=FIELDS)
+        w.writeheader()
+        w.writerows(data)
+    finally:
+        if out:
+            fh.close()
+    if out:
+        print(f"CSV escrito en: {out}", file=sys.stderr)
+
+
+def print_excel(data, out):
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+    except ImportError:
+        print(
+            "Aviso: python3+openpyxl no disponible. Generando CSV en su lugar.",
+            file=sys.stderr,
+        )
+        if out and out.lower().endswith(".xlsx"):
+            out = out[:-5] + ".csv"
+        print_csv(data, out or "exports/sesiones.csv")
+        return
+
+    if not out:
+        os.makedirs("exports", exist_ok=True)
+        out = f"exports/sesiones_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sesiones"
+
+    headers = [
+        "Session", "Project", "Hora", "Modelo", "Input", "Cache+",
+        "Cache~", "Output", "Reasoning", "Total", "Coste $", "Prompt",
+        "Directorio",
+    ]
+    ws.append(headers)
+    for c in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=c)
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill("solid", fgColor="DDDDDD")
+        cell.alignment = Alignment(horizontal="center")
+
+    total_cost = 0.0
+    total_tokens = 0
+    red_fill = PatternFill("solid", fgColor="FFCCCC")
+
+    for d in data:
+        ws.append(
+            [
+                d["session"], d["project"], d["hora"], d["modelo"],
+                d["input"], d["cache_write"], d["cache_read"], d["output"],
+                d["reasoning"], d["total"], d["coste_usd"], d["prompt"],
+                d["directorio"],
+            ]
+        )
+        r = ws.max_row
+        if d["coste_usd"] >= 5.0:
+            for c in range(1, 14):
+                ws.cell(row=r, column=c).fill = red_fill
+        total_cost += d["coste_usd"]
+        total_tokens += d["total"]
+
+    widths = [13, 26, 20, 24, 10, 11, 13, 10, 11, 12, 10, 60, 60]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    for r in range(2, ws.max_row + 1):
+        for c in [5, 6, 7, 8, 9, 10]:
+            ws.cell(row=r, column=c).number_format = "#,##0"
+        ws.cell(row=r, column=11).number_format = '"$"#,##0.0000'
+
+    r = ws.max_row + 2
+    ws.cell(row=r, column=1, value="TOTAL").font = Font(bold=True)
+    ws.cell(row=r, column=10, value=total_tokens).number_format = "#,##0"
+    ws.cell(row=r, column=11, value=total_cost).number_format = '"$"#,##0.0000'
+
+    wb.save(out)
+    print(f"Excel escrito en: {out}")
+    print(f"  {len(data)} sesiones, {total_tokens:,} tokens, ${total_cost:.4f}")
+
+
+def main(argv):
+    args = parse_args(argv)
+    data = collect(args)
+
+    if not data:
+        print("No hay sesiones con esos filtros.", file=sys.stderr)
+        return 0
+
+    if args.raw:
+        print_raw(data)
+    elif args.json:
+        print_json(data)
+    elif args.csv:
+        print_csv(data, args.out)
+    elif args.excel:
+        print_excel(data, args.out)
+    else:
+        print_table(data, args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""~/.opencode/bin/opencode-context-evolution
+Evolución del contexto turno a turno de una sesión de opencode, con colores
+y detección de saltos. Equivalente a claude-context-evolution pero leyendo
+directamente de la base de datos SQLite de opencode.
+
+Uso:
+  opencode-context-evolution <session-id | prefijo> [--raw|--json|--csv|--excel]
+                             [--out FICHERO] [--top N]
+"""
+
+import argparse
+import csv
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime
+
+
+def data_dir() -> str:
+    if os.environ.get("OPENCODE_DATA_DIR"):
+        return os.environ["OPENCODE_DATA_DIR"]
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return os.path.join(xdg, "opencode")
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "opencode")
+
+
+DB_PATH = os.path.join(data_dir(), "opencode.db")
+
+RESET = "\033[0m"
+DIM = "\033[2m"
+BOLD = "\033[1m"
+CYAN = "\033[36m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+GREY = "\033[90m"
+
+RED_DELTA = 10000
+YELLOW_DELTA = 3000
+
+FIELDS = [
+    "n", "hora", "tipo", "input", "cache_write", "cache_read", "output",
+    "reasoning", "prefijo", "delta", "tools", "texto",
+]
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog=os.path.basename(argv[0]),
+        description="Evolución del contexto turno a turno de una sesión de opencode.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+Salida (por defecto: tabla):
+  --raw     TSV crudo por stdout
+  --json    JSON por stdout
+  --csv     CSV por stdout (o a --out)
+  --excel   Genera .xlsx (requiere python3 + openpyxl; si no, cae a .csv)
+  --out F   Escribe la salida a F (por defecto: exports/<sid>.xlsx)
+  --top N   Solo los N turnos con mayor Δ
+
+Ejemplos:
+  %(prog)s ses_abc123
+  %(prog)s ses_abc --excel
+  %(prog)s ses_abc --top 5
+""",
+    )
+    p.add_argument("session", help="id de sesión (o prefijo) ")
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument("--raw", action="store_true")
+    fmt.add_argument("--json", action="store_true")
+    fmt.add_argument("--csv", action="store_true")
+    fmt.add_argument("--excel", action="store_true")
+    p.add_argument("--out", metavar="FICHERO")
+    p.add_argument("--top", type=int, default=0, metavar="N")
+    return p.parse_args(argv[1:])
+
+
+def open_db():
+    if not os.path.isfile(DB_PATH):
+        print(f"No existe la base de datos: {DB_PATH}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    except sqlite3.Error as e:
+        print(f"Error abriendo la base de datos: {e}", file=sys.stderr)
+        sys.exit(1)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def resolve_session(conn, arg):
+    row = conn.execute(
+        "SELECT id, title, directory FROM session WHERE id = ?", (arg,)
+    ).fetchone()
+    if row:
+        return row
+    row = conn.execute(
+        "SELECT id, title, directory FROM session "
+        "WHERE id LIKE ? OR slug = ? ORDER BY time_created DESC LIMIT 1",
+        (arg + "%", arg),
+    ).fetchone()
+    return row
+
+
+def clean(text: str) -> str:
+    import re
+
+    text = re.sub(r"<[^>]*>", "", text or "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def load_turns(conn, sid):
+    msgs = conn.execute(
+        "SELECT id, time_created, data FROM message "
+        "WHERE session_id = ? ORDER BY time_created",
+        (sid,),
+    ).fetchall()
+
+    parts = {}
+    for p in conn.execute(
+        "SELECT message_id, data FROM part WHERE session_id = ?", (sid,)
+    ):
+        parts.setdefault(p["message_id"], []).append(json.loads(p["data"]))
+
+    turns = []
+    n = 0
+    prev_prefix = 0
+    prefix = 0
+
+    for m in msgs:
+        d = json.loads(m["data"])
+        role = d.get("role")
+        ts = datetime.fromtimestamp((m["time_created"] or 0) / 1000).strftime(
+            "%H:%M:%S"
+        )
+        mparts = parts.get(m["id"], [])
+
+        if role == "assistant":
+            tok = d.get("tokens") or {}
+            cache = tok.get("cache") or {}
+            inp = int(tok.get("input") or 0)
+            cc = int(cache.get("write") or 0)
+            cr = int(cache.get("read") or 0)
+            out = int(tok.get("output") or 0)
+            reason = int(tok.get("reasoning") or 0)
+            if inp + cc + cr + out + reason == 0:
+                continue
+            n += 1
+            prev_prefix = prefix
+            prefix = inp + cc + cr
+            tools = ",".join(
+                p.get("tool", "")
+                for p in mparts
+                if p.get("type") == "tool" and p.get("tool")
+            )
+            text = " ".join(
+                p.get("text", "") for p in mparts if p.get("type") == "text"
+            )
+            turns.append(
+                {
+                    "n": n,
+                    "hora": ts,
+                    "tipo": "assistant",
+                    "input": inp,
+                    "cache_write": cc,
+                    "cache_read": cr,
+                    "output": out,
+                    "reasoning": reason,
+                    "prefijo": prefix,
+                    "delta": prefix - prev_prefix,
+                    "tools": tools,
+                    "texto": clean(text)[:70],
+                }
+            )
+        elif role == "user":
+            text = " ".join(
+                p.get("text", "") for p in mparts if p.get("type") == "text"
+            )
+            turns.append(
+                {
+                    "n": n,
+                    "hora": ts,
+                    "tipo": "user",
+                    "input": 0,
+                    "cache_write": 0,
+                    "cache_read": 0,
+                    "output": 0,
+                    "reasoning": 0,
+                    "prefijo": prefix,
+                    "delta": 0,
+                    "tools": "",
+                    "texto": clean(text)[:70],
+                }
+            )
+
+    return turns
+
+
+def fmt_num(n) -> str:
+    s = "-" if n < 0 else ""
+    v = abs(int(n))
+    if v < 1000:
+        return f"{s}{v}"
+    out = ""
+    while v >= 1000:
+        out = f".{v % 1000:03d}{out}"
+        v //= 1000
+    return f"{s}{v}{out}"
+
+
+def print_table(sid, title, turns):
+    n_turns = sum(1 for t in turns if t["tipo"] == "assistant")
+    total_prefix = sum(t["prefijo"] for t in turns if t["tipo"] == "assistant")
+    total_out = sum(t["output"] for t in turns if t["tipo"] == "assistant")
+
+    print()
+    print(f"{BOLD}Sesión:{RESET} {sid}")
+    if title:
+        print(f"{DIM}Título:{RESET} {clean(title)[:100]}")
+    print(
+        f"{DIM}Turnos assistant:{RESET} {n_turns}   "
+        f"{DIM}Prefijo acumulado:{RESET} {fmt_num(total_prefix)} tok   "
+        f"{DIM}Output:{RESET} {fmt_num(total_out)} tok"
+    )
+    print()
+    print(
+        f"{BOLD}{'#':>3}  {'HORA':<8} {'TIPO':<9} {'INPUT':>9} {'CACHE+':>9} "
+        f"{'CACHE~':>10} {'OUTPUT':>8} {'PREFIJO':>10} {'Δ':>9}  "
+        f"{'TOOLS':<22} TEXTO{RESET}"
+    )
+    print(f"{GREY}{'─' * 130}{RESET}")
+
+    for t in turns:
+        if t["tipo"] == "assistant":
+            if t["delta"] >= RED_DELTA:
+                d_color = RED
+            elif t["delta"] >= YELLOW_DELTA:
+                d_color = YELLOW
+            else:
+                d_color = DIM
+            row_color = ""
+            mark = " ⚠" if t["delta"] >= RED_DELTA else ""
+        else:
+            d_color = GREY
+            row_color = GREY
+            mark = ""
+
+        print(
+            f"{row_color}{t['n']:>3}  {t['hora']:<8} {t['tipo']:<9} "
+            f"{fmt_num(t['input']):>9} {fmt_num(t['cache_write']):>9} "
+            f"{fmt_num(t['cache_read']):>10} {fmt_num(t['output']):>8} "
+            f"{CYAN}{fmt_num(t['prefijo']):>10}{RESET} "
+            f"{d_color}{fmt_num(t['delta']) + mark:>9}{RESET}  "
+            f"{t['tools'][:22]:<22} {t['texto'][:60]}{RESET}"
+        )
+
+
+def apply_top(turns, top):
+    if top > 0:
+        return sorted(turns, key=lambda t: t["delta"], reverse=True)[:top]
+    return turns
+
+
+def write_csv(turns, out):
+    if out:
+        parent = os.path.dirname(out)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    fh = open(out, "w", newline="", encoding="utf-8") if out else sys.stdout
+    try:
+        w = csv.DictWriter(fh, fieldnames=FIELDS)
+        w.writeheader()
+        w.writerows(turns)
+    finally:
+        if out:
+            fh.close()
+    if out:
+        print(f"CSV escrito en: {out}", file=sys.stderr)
+
+
+def write_excel(sid, turns, out):
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+    except ImportError:
+        print(
+            "Aviso: openpyxl no instalado. Instalación: pip install openpyxl\n"
+            "        Generando CSV en su lugar.",
+            file=sys.stderr,
+        )
+        if out and out.lower().endswith(".xlsx"):
+            out = out[:-5] + ".csv"
+        write_csv(turns, out or f"exports/{sid}.csv")
+        return
+
+    if not out:
+        os.makedirs("exports", exist_ok=True)
+        out = f"exports/{sid}.xlsx"
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Turnos"
+
+    headers = ["#", "Hora", "Tipo", "Input", "Cache+", "Cache~", "Output",
+               "Reasoning", "Prefijo", "Δ", "Tools", "Texto"]
+    ws.append(headers)
+    for c in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=c)
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill("solid", fgColor="DDDDDD")
+        cell.alignment = Alignment(horizontal="center")
+
+    red_fill = PatternFill("solid", fgColor="FFCCCC")
+    yellow_fill = PatternFill("solid", fgColor="FFF2CC")
+
+    for t in turns:
+        ws.append(
+            [
+                t["n"], t["hora"], t["tipo"], t["input"], t["cache_write"],
+                t["cache_read"], t["output"], t["reasoning"], t["prefijo"],
+                t["delta"], t["tools"], t["texto"],
+            ]
+        )
+        r = ws.max_row
+        if t["tipo"] == "assistant":
+            if t["delta"] >= RED_DELTA:
+                for c in range(1, 13):
+                    ws.cell(row=r, column=c).fill = red_fill
+            elif t["delta"] >= YELLOW_DELTA:
+                for c in range(1, 13):
+                    ws.cell(row=r, column=c).fill = yellow_fill
+        else:
+            for c in range(1, 13):
+                ws.cell(row=r, column=c).font = Font(color="888888", italic=True)
+
+    widths = [5, 10, 11, 10, 10, 12, 10, 11, 12, 10, 24, 70]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    for r in range(2, ws.max_row + 1):
+        for c in [4, 5, 6, 7, 8, 9, 10]:
+            ws.cell(row=r, column=c).number_format = "#,##0"
+
+    ws2 = wb.create_sheet("Resumen")
+    n_turns = sum(1 for t in turns if t["tipo"] == "assistant")
+    total_prefix = sum(t["prefijo"] for t in turns if t["tipo"] == "assistant")
+    total_out = sum(t["output"] for t in turns if t["tipo"] == "assistant")
+    ws2.append(["Sesión", sid])
+    ws2.append(["Turnos assistant", n_turns])
+    ws2.append(["Prefijo acumulado", total_prefix])
+    ws2.append(["Output acumulado", total_out])
+    for c in range(1, 3):
+        ws2.cell(row=1, column=c).font = Font(bold=True)
+    for r in range(2, 5):
+        ws2.cell(row=r, column=2).number_format = "#,##0"
+    ws2.column_dimensions["A"].width = 22
+    ws2.column_dimensions["B"].width = 20
+
+    wb.save(out)
+    print(f"Excel escrito en: {out}")
+
+
+def main(argv):
+    args = parse_args(argv)
+    conn = open_db()
+    try:
+        sess = resolve_session(conn, args.session)
+        if not sess:
+            print(f"No encuentro la sesión: {args.session}", file=sys.stderr)
+            return 1
+        sid, title = sess["id"], sess["title"]
+        turns = load_turns(conn, sid)
+    finally:
+        conn.close()
+
+    if not turns:
+        print(f"La sesión {sid} no tiene mensajes.", file=sys.stderr)
+        return 1
+
+    turns = apply_top(turns, args.top)
+
+    if args.raw:
+        print("\t".join(FIELDS))
+        for t in turns:
+            print("\t".join(str(t[f]) for f in FIELDS))
+    elif args.json:
+        print(json.dumps({"session": sid, "turns": turns}, ensure_ascii=False, indent=2))
+    elif args.csv:
+        write_csv(turns, args.out)
+    elif args.excel:
+        write_excel(sid, turns, args.out)
+    else:
+        print_table(sid, title, turns)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

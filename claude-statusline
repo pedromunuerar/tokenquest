@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Barra de estado para Claude Code: contexto real (caché incluida) y aviso al pasar
+# de CLAUDE_CTX_AVISO tokens (150000 por defecto). Recibe un JSON por stdin.
+
+AVISO="${CLAUDE_CTX_AVISO:-150000}"
+# input_tokens por sí solo casi siempre ronda 0: el contexto está en la caché.
+read -r ctx pct out < <(jq -r '
+  (.context_window // {}) as $c | ($c.current_usage // {}) as $u |
+  [ (($u.input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0)),
+    ($c.used_percentage // 0 | floor), ($u.output_tokens // 0) ] | join(" ")')
+
+color=""; nota=""; fin=""
+if [ "${ctx:-0}" -ge "$AVISO" ]; then
+  color=$'\033[31m'; fin=$'\033[0m'; nota=" | Contexto grande: /clear si cambias de tarea, /compact si sigues"
+fi
+printf "%sCtx: %'d tok (%s%%) | Últ. salida: %'d tok%s%s\n" "$color" "${ctx:-0}" "${pct:-0}" "${out:-0}" "$nota" "$fin"

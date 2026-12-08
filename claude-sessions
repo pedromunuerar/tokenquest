@@ -1,0 +1,360 @@
+#!/usr/bin/env bash
+# ~/.claude/bin/claude-sessions
+# Lista sesiones de Claude Code con filtros de fecha y coste estimado (por modelo)
+# y salidas en tabla, TSV, JSON, CSV o Excel.
+
+set -euo pipefail
+# shellcheck source=claude-comun.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/claude-comun.sh"
+
+PROJECTS_DIR="${HOME}/.claude/projects"
+
+# --- Defaults ---
+SINCE_DATE=""
+UNTIL_DATE=""
+LAST_N=0
+ALL=0
+PROJECT_FILTER=""
+OUTPUT_MODE="table"   # table | raw | json | csv | excel
+OUT_FILE=""
+
+# --- Parseo ---
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --today)       SINCE_DATE="$(date +%Y-%m-%d)"; UNTIL_DATE="$(date +%Y-%m-%d)"; shift ;;
+    --since-days)  N="${2:-1}"; SINCE_DATE="$(date -d "-${N} days" +%Y-%m-%d)"; shift 2 ;;
+    --since)       SINCE_DATE="${2:-}"; shift 2 ;;
+    --until)       UNTIL_DATE="${2:-}"; shift 2 ;;
+    --last)        LAST_N="${2:-10}"; shift 2 ;;
+    --all)         ALL=1; shift ;;
+    --project)     PROJECT_FILTER="${2:-}"; shift 2 ;;
+    --raw)         OUTPUT_MODE="raw";   shift ;;
+    --json)        OUTPUT_MODE="json";  shift ;;
+    --csv)         OUTPUT_MODE="csv";   shift ;;
+    --excel)       OUTPUT_MODE="excel"; shift ;;
+    --out)         OUT_FILE="${2:-}"; shift 2 ;;
+    -h|--help)
+      cat <<EOF
+Uso: $0 [filtros] [formato]
+
+Filtros de fecha (por defecto: hoy):
+  --today              Solo hoy
+  --since-days N       Últimos N días
+  --since YYYY-MM-DD   Desde fecha
+  --until YYYY-MM-DD   Hasta fecha
+  --last N             Las N sesiones más recientes
+  --all                Todas las sesiones
+
+Otros filtros:
+  --project NOMBRE     Solo ese proyecto (subcadena del directorio)
+
+Formato de salida (por defecto: tabla):
+  --raw                TSV crudo
+  --json               JSON
+  --csv                CSV
+  --excel              Excel (.xlsx; requiere python3 + openpyxl)
+  --out FICHERO        Fichero de salida (csv/excel)
+
+Columnas %5H y %SEM: parte del límite de 5 h y semanal del plan que equivale al
+coste de la sesión. Son una estimación; una sesión que abarca varias ventanas
+de 5 h puede superar el 100 %.
+
+Ejemplos:
+  $0                                   # hoy (tabla)
+  $0 --since-days 7                    # últimos 7 días
+  $0 --last 10                         # 10 sesiones más recientes
+  $0 --all --excel                     # todas, a exports/
+  $0 --since 2026-12-01 --until 2026-12-05
+EOF
+      exit 0 ;;
+    *) echo "Opción desconocida: $1" >&2; exit 1 ;;
+  esac
+done
+
+command -v jq >/dev/null || { echo "Error: jq no está instalado." >&2; exit 1; }
+
+# --- Construir el filtro de find ---
+FIND_ARGS=()
+if [ "$ALL" -eq 0 ]; then
+  if [ -z "$SINCE_DATE" ] && [ -z "$UNTIL_DATE" ]; then
+    # Default: hoy
+    SINCE_DATE="$(date +%Y-%m-%d)"
+    UNTIL_DATE="$(date +%Y-%m-%d)"
+  fi
+  if [ -n "$SINCE_DATE" ]; then
+    FIND_ARGS+=(-newermt "$SINCE_DATE 00:00:00")
+  fi
+  if [ -n "$UNTIL_DATE" ]; then
+    FIND_ARGS+=(! -newermt "$UNTIL_DATE 23:59:59")
+  fi
+fi
+
+if [ ! -d "$PROJECTS_DIR" ]; then
+  echo "No existe el directorio: $PROJECTS_DIR" >&2
+  exit 1
+fi
+
+SEARCH_DIRS=("$PROJECTS_DIR")
+if [ -n "$PROJECT_FILTER" ]; then
+  # Claude Code nombra cada carpeta con la ruta del proyecto, cambiando por "-"
+  # todo lo que no sea letra o número. Se hace lo mismo con el filtro y se busca
+  # como subcadena, sin distinguir mayúsculas (igual que opencode-sessions).
+  shopt -s globasciiranges   # que a-z no incluya vocales con tilde
+  PROJECT_SLUG="${PROJECT_FILTER//[^a-zA-Z0-9]/-}"
+  mapfile -d '' -t SEARCH_DIRS < <(
+    find "$PROJECTS_DIR" -mindepth 1 -maxdepth 1 -type d -iname "*${PROJECT_SLUG}*" -print0)
+  if [ "${#SEARCH_DIRS[@]}" -eq 0 ]; then
+    echo "No hay sesiones con esos filtros." >&2
+    exit 0
+  fi
+fi
+
+# --- Recolectar archivos (y ordenar por mtime descendente si --last) ---
+FILES_TMP=$(mktemp)
+trap 'rm -f "$FILES_TMP"' EXIT
+
+if [ "$LAST_N" -gt 0 ]; then
+  # find sin filtro de fecha, ordenar por mtime, cortar N
+  find "${SEARCH_DIRS[@]}" -name '*.jsonl' -printf '%T@\t%p\n' 2>/dev/null \
+    | sort -rn \
+    | head -n "$LAST_N" \
+    | cut -f2- > "$FILES_TMP"
+else
+  find "${SEARCH_DIRS[@]}" -name '*.jsonl' "${FIND_ARGS[@]}" -print0 2>/dev/null \
+    | tr '\0' '\n' > "$FILES_TMP"
+fi
+
+if [ ! -s "$FILES_TMP" ]; then
+  echo "No hay sesiones con esos filtros." >&2
+  exit 0
+fi
+
+calcular_limites
+
+# --- Extraer datos por sesión ---
+DATA_TMP=$(mktemp)
+trap 'rm -f "$FILES_TMP" "$DATA_TMP"' EXIT
+
+while IFS= read -r file; do
+  [ -z "$file" ] && continue
+  [ -f "$file" ] || continue
+
+  totals=$(mensajes_unicos "$file" | awk -F'\t' -v l5="$LIM_5H" -v ls="$LIM_SEMANA" "$AWK_COSTE"'
+    {
+      usd += coste($3,$4,$5,$6,$7,$8,$9,$10,$11)
+      ti+=$4; tcc+=$5; tcr+=$8; to+=$9
+    }
+    END {
+      printf "%.0f %.0f %.0f %.0f %.0f %.4f %s %s\n", ti, tcc, tcr, to, ti+tcc+tcr+to, usd,
+        (l5 ? sprintf("%.4f", usd*100/l5) : ""), (ls ? sprintf("%.4f", usd*100/ls) : "")
+    }' | tr ' ' '\037')
+  IFS=$'\037' read -r input cc cr out total cost pct5 pctsem <<< "$totals"
+
+  [ "$total" = "0" ] && continue
+
+  # Primer mensaje en una sola línea: un salto o tabulador rompería el TSV
+  first=$(jq -nRr '
+    first(inputs | fromjson? | select(type=="object")
+      | select((.type=="user" or .type=="assistant") and .message.content != null))
+    | (.timestamp // "" | .[0:19] | sub("T"; " ")) + "\u001f" + (
+        .message.content
+        | if type == "string" then . else ([.[]? | select(.type=="text") | .text] | join(" ")) end
+        | gsub("<[^>]*>"; "") | gsub("\\s+"; " ") | ltrimstr(" ") | .[0:60])
+  ' "$file" 2>/dev/null) || true
+  IFS=$'\037' read -r ts prompt <<< "$first"
+
+  proj=$(basename "$(dirname "$file")")
+  sid=$(basename "$file" .jsonl | cut -c1-8)
+
+  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+    "$sid" "$proj" "$ts" "$input" "$cc" "$cr" "$out" "$total" "$cost" "$prompt" "$file" "$pct5" "$pctsem" \
+    >> "$DATA_TMP"
+done < "$FILES_TMP"
+
+if [ ! -s "$DATA_TMP" ]; then
+  echo "No hay sesiones con datos en ese rango." >&2
+  exit 0
+fi
+
+HEADER=$'session\tproject\thora\tinput\tcache_create\tcache_read\toutput\ttotal\tcoste\tprimer_prompt\tarchivo\tpct_5h\tpct_semana'
+
+escribir_csv() {
+  {
+    printf "%s\n" "${HEADER/coste/coste_usd}"
+    sort -t$'\t' -k9,9 -rn "$DATA_TMP"
+  } | tsv_a_csv
+}
+
+# --- Salida ---
+case "$OUTPUT_MODE" in
+
+  raw)
+    printf "%s\n" "$HEADER"
+    sort -t$'\t' -k9,9 -rn "$DATA_TMP"
+    ;;
+
+  json)
+    sort -t$'\t' -k9,9 -rn "$DATA_TMP" | jq -Rs '
+      split("\n") | map(select(length>0)) | map(split("\t")) | map({
+        session:       .[0],
+        project:       .[1],
+        hora:          .[2],
+        input:         (.[3]|tonumber),
+        cache_create:  (.[4]|tonumber),
+        cache_read:    (.[5]|tonumber),
+        output:        (.[6]|tonumber),
+        total:         (.[7]|tonumber),
+        coste_usd:     (.[8]|tonumber),
+        primer_prompt: .[9],
+        archivo:       .[10],
+        pct_5h:        (.[11] | if . == "" then null else tonumber end),
+        pct_semana:    (.[12] | if . == "" then null else tonumber end)
+      })'
+    ;;
+
+  csv)
+    if [ -n "$OUT_FILE" ]; then
+      escribir_csv > "$OUT_FILE"
+      echo "CSV escrito en: $OUT_FILE" >&2
+    else
+      escribir_csv
+    fi
+    ;;
+
+  excel)
+    if ! command -v python3 >/dev/null || ! python3 -c "import openpyxl" 2>/dev/null; then
+      echo "Aviso: python3+openpyxl no disponible. Generando CSV en su lugar." >&2
+      OUTPUT_MODE="csv"
+      OUT_FILE="${OUT_FILE:-exports/sesiones.csv}"
+    fi
+
+    if [ "$OUTPUT_MODE" = "excel" ]; then
+      mkdir -p exports
+      OUT_FILE="${OUT_FILE:-exports/sesiones_$(date +%Y%m%d_%H%M%S).xlsx}"
+      sort -t$'\t' -k9,9 -rn "$DATA_TMP" > "${DATA_TMP}.sorted"
+
+      python3 - "${DATA_TMP}.sorted" "$OUT_FILE" <<'PY'
+import sys, csv
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+
+tsv_path, out_path = sys.argv[1], sys.argv[2]
+
+wb = Workbook()
+ws = wb.active
+ws.title = "Sesiones"
+
+headers = ["Session","Project","Hora","Input","Cache+","Cache~","Output","Total","Coste $","Primer prompt","Archivo","% 5h","% semana"]
+ws.append(headers)
+for c in range(1, len(headers)+1):
+    cell = ws.cell(row=1, column=c)
+    cell.font = Font(bold=True)
+    cell.fill = PatternFill("solid", fgColor="DDDDDD")
+    cell.alignment = Alignment(horizontal="center")
+
+total_cost = 0.0
+total_tokens = 0
+red_fill = PatternFill("solid", fgColor="FFCCCC")
+
+with open(tsv_path, newline="", encoding="utf-8") as f:
+    for row in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE):
+        if len(row) < 13:
+            continue
+        sid, proj, ts, inp, cc, cr, out, total, cost, prompt, path, pct5, pctsem = row
+        ws.append([sid, proj, ts, int(inp), int(cc), int(cr), int(out),
+                   int(total), float(cost), prompt, path,
+                   float(pct5) if pct5 else None, float(pctsem) if pctsem else None])
+        r = ws.max_row
+        if float(cost) >= 5.0:
+            for c in range(1, 14):
+                ws.cell(row=r, column=c).fill = red_fill
+        total_cost += float(cost)
+        total_tokens += int(total)
+
+widths = [11, 26, 20, 10, 11, 13, 10, 12, 10, 60, 60, 9, 10]
+for i, w in enumerate(widths, start=1):
+    ws.column_dimensions[get_column_letter(i)].width = w
+
+for r in range(2, ws.max_row + 1):
+    for c in [4, 5, 6, 7, 8]:
+        ws.cell(row=r, column=c).number_format = '#,##0'
+    ws.cell(row=r, column=9).number_format = '"$"#,##0.0000'
+    for c in [12, 13]:
+        ws.cell(row=r, column=c).number_format = '0.00"%"'
+
+# Resumen al final
+r = ws.max_row + 2
+ws.cell(row=r, column=1, value="TOTAL").font = Font(bold=True)
+ws.cell(row=r, column=8, value=total_tokens).number_format = '#,##0'
+ws.cell(row=r, column=9, value=total_cost).number_format = '"$"#,##0.0000'
+
+n_sesiones = r - 3
+wb.save(out_path)
+print(f"Excel escrito en: {out_path}")
+print(f"  {n_sesiones} sesiones, {total_tokens:,} tokens, ${total_cost:.4f}")
+PY
+
+      rm -f "${DATA_TMP}.sorted"
+    else
+      OUT_FILE="${OUT_FILE:-exports/sesiones.csv}"
+      mkdir -p "$(dirname "$OUT_FILE")"
+      escribir_csv > "$OUT_FILE"
+      echo "CSV escrito en: $OUT_FILE" >&2
+    fi
+    ;;
+
+  table|*)
+    C_RESET=$'\033[0m'
+    C_DIM=$'\033[2m'
+    C_BOLD=$'\033[1m'
+    C_CYAN=$'\033[36m'
+    C_GREEN=$'\033[32m'
+    C_YELLOW=$'\033[33m'
+    C_RED=$'\033[31m'
+
+    # Cabecera
+    if [ "$ALL" -eq 1 ]; then
+      RANGO="todas"
+    elif [ "$LAST_N" -gt 0 ]; then
+      RANGO="últimas $LAST_N"
+    elif [ "$SINCE_DATE" = "$(date +%Y-%m-%d)" ] && [ "$UNTIL_DATE" = "$(date +%Y-%m-%d)" ]; then
+      RANGO="hoy"
+    else
+      RANGO="${SINCE_DATE:-…} → ${UNTIL_DATE:-hoy}"
+    fi
+
+    N=$(wc -l < "$DATA_TMP")
+    TOTAL_COST=$(awk -F'\t' '{s+=$9} END{printf "%.4f", s}' "$DATA_TMP")
+    TOTAL_TOK=$(awk -F'\t' '{s+=$8} END{printf "%.0f", s}' "$DATA_TMP")
+
+    echo
+    printf "%sSesiones:%s %s   %sRango:%s %s   %sCoste total:%s %s\$   %sTokens:%s %s\n" \
+      "$C_BOLD" "$C_RESET" "$N" \
+      "$C_DIM" "$C_RESET" "$RANGO" \
+      "$C_DIM" "$C_RESET" "$TOTAL_COST" \
+      "$C_DIM" "$C_RESET" "$(fmt_num "$TOTAL_TOK")"
+    imprimir_limites
+
+    printf "%s%-10s %-28s %-19s %8s %9s %10s %8s %10s %9s %8s %8s  %s%s\n" \
+      "$C_BOLD" "SESSION" "PROJECT" "HORA" "INPUT" "CACHE+" "CACHE~" "OUTPUT" "TOTAL" "COSTE" "%5H" "%SEM" "PROMPT" "$C_RESET"
+    printf "%s%s%s\n" "$C_DIM" "$(printf '─%.0s' {1..178})" "$C_RESET"
+
+    sort -t$'\t' -k9,9 -rn "$DATA_TMP" | tr '\t' '\037' \
+      | while IFS=$'\037' read -r sid proj ts inp cc cr out total cost prompt path pct5 pctsem; do
+      # Color según coste
+      if awk -v c="$cost" 'BEGIN{exit !(c >= 5.0)}'; then row_color="$C_RED"
+      elif awk -v c="$cost" 'BEGIN{exit !(c >= 1.0)}'; then row_color="$C_YELLOW"
+      else row_color=""
+      fi
+
+      printf "%s%-10s %-28s %-19s %8s %9s %10s %8s %10s %s%8s\$ %8s %8s%s  %s\n" \
+        "$row_color" \
+        "$sid" "${proj:0:28}" "$ts" \
+        "$(fmt_num "$inp")" "$(fmt_num "$cc")" "$(fmt_num "$cr")" "$(fmt_num "$out")" \
+        "$(fmt_num "$total")" \
+        "$C_GREEN" "$cost" "$(fmt_pct "$pct5")" "$(fmt_pct "$pctsem")" "$C_RESET" \
+        "${prompt:0:60}"
+    done
+    ;;
+esac

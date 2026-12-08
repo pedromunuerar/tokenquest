@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Compara dos periodos de uso de Claude Code y señala dónde hay margen de ahorro.
+
+Solo muestra medidas: no incluye prompts, comandos ni contenido de ficheros.
+Los precios y los límites del plan salen de claude-comun.sh.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from statistics import median
+
+AQUI = Path(__file__).resolve().parent
+PROYECTOS = Path.home() / ".claude" / "projects"
+CONTEXTO_ALTO = 150_000     # tokens; el mismo umbral que claude-statusline
+SALIDA_GRANDE = 20_000      # caracteres de un resultado de herramienta
+MODELO_ALTERNATIVO = "claude-sonnet-5-5"
+
+BASH_COSTES = r'''
+source "$1"
+awk -F'\t' -v alt="$2" "$AWK_COSTE"'
+  { t = coste($1,$2,$3,$4,$5,$6,$7,$8,$9); b = coste($1,$2,$3,$4,$5,$6,$7,"","")
+    mult = b > 0 ? t / b : 1
+    lec = mult * $6 * p_r / 1e6; sal = mult * $7 * p_o / 1e6
+    printf "%.9f\t%.9f\t%.9f\t%.9f\n", t, lec, sal, coste(alt,$2,$3,$4,$5,$6,$7,"",$9) }'
+'''
+BASH_LIMITES = r'''
+source "$1"; PROJECTS_DIR="$2"
+calcular_limites
+printf "%s\t%s\n" "$LIM_5H" "$LIM_SEMANA"
+'''
+
+
+def bash(codigo, *args, entrada=""):
+    return subprocess.run(["bash", "-c", codigo, "bash", str(AQUI / "claude-comun.sh"), *args],
+                          input=entrada, stdout=subprocess.PIPE, text=True, check=True).stdout
+
+
+def leer(desde, proyecto):
+    """Devuelve (respuestas únicas, resultados de herramientas, lecturas con Read)."""
+    respuestas, resultados, lecturas = {}, {}, {}
+    # Igual que claude-sessions: la carpeta es la ruta con "-" en lo que no es alfanumérico
+    filtro = re.sub(r"[^a-zA-Z0-9]", "-", proyecto).lower()
+    ficheros = []
+    for f in PROYECTOS.rglob("*.jsonl"):
+        rel = f.relative_to(PROYECTOS)
+        if filtro in rel.parts[0].lower():
+            mtime = f.stat().st_mtime
+            if date.fromtimestamp(mtime) >= desde:
+                ficheros.append((mtime, f, rel))
+    for _, f, rel in sorted(ficheros):
+        # <proyecto>/<sesión>/subagents/... -> el coste es de la sesión principal
+        sub = "subagents" in rel.parts
+        sesion = rel.parts[1] if sub else f.stem
+        nombres = {}
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for linea in fh:
+                try:
+                    d = json.loads(linea)
+                    ts = datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).astimezone()
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                m = d.get("message")
+                if not isinstance(m, dict):
+                    continue
+                bloques = m.get("content")
+                bloques = [b for b in bloques if isinstance(b, dict)] if isinstance(bloques, list) else []
+                if d.get("type") == "assistant":
+                    for b in bloques:
+                        if b.get("type") == "tool_use":
+                            nombres[b["id"]] = b["name"]
+                            if b["name"] == "Read":
+                                e = b.get("input") or {}
+                                # Leer otro tramo del mismo fichero no es una relectura
+                                lecturas[b["id"]] = (ts, str(f), e.get("file_path"), e.get("offset"),
+                                                     e.get("limit"), e.get("pages"))
+                    if m.get("usage") and m.get("model") != "<synthetic>":
+                        anotar(respuestas, m, d, ts, str(f), sesion, sub, bloques)
+                elif d.get("type") == "user":
+                    for b in bloques:
+                        if b.get("type") == "tool_result":
+                            c = b.get("content") or ""
+                            if isinstance(c, list):
+                                c = "".join(x.get("text", "") for x in c if isinstance(x, dict))
+                            ident = b.get("tool_use_id")
+                            resultados.setdefault(ident, (ts, nombres.get(ident, "?"), len(c)))
+    return list(respuestas.values()), list(resultados.values()), list(lecturas.values())
+
+
+def anotar(respuestas, m, d, ts, fichero, sesion, sub, bloques):
+    """Una respuesta por message.id: último usage, herramientas de todas las líneas."""
+    u = m["usage"]
+    cc = u.get("cache_creation") or {}
+    clave = m.get("id") or d.get("uuid")
+    r = respuestas.setdefault(clave, {"fichero": fichero, "sesion": sesion, "sub": sub, "ts": ts, "tools": {}})
+    r["tools"].update({b["id"]: b["name"] for b in bloques if b.get("type") == "tool_use"})
+    r.update(
+        modelo=m.get("model") or "unknown", esfuerzo=d.get("effort") or "?",
+        inp=u.get("input_tokens") or 0, cc=u.get("cache_creation_input_tokens") or 0,
+        cc5=cc.get("ephemeral_5m_input_tokens") or 0, cc1=cc.get("ephemeral_1h_input_tokens") or 0,
+        cr=u.get("cache_read_input_tokens") or 0, out=u.get("output_tokens") or 0,
+        speed=u.get("speed") or "", geo=u.get("inference_geo") or "")
+    r["prefijo"] = r["inp"] + r["cc"] + r["cr"]
+
+
+def poner_costes(resp):
+    campos = ("modelo", "inp", "cc", "cc5", "cc1", "cr", "out", "speed", "geo")
+    filas = "".join("\t".join(str(r[c]) for c in campos) + "\n" for r in resp)
+    for r, linea in zip(resp, bash(BASH_COSTES, MODELO_ALTERNATIVO, entrada=filas).splitlines()):
+        r["usd"], r["lectura"], r["salida"], r["alt"] = map(float, linea.split("\t"))
+        r["entrada"] = r["usd"] - r["lectura"] - r["salida"]
+
+
+def encadenar(resp):
+    """Añade a cada respuesta su salto de contexto y si tuvo que rehacer la caché."""
+    hilos = defaultdict(list)
+    for r in sorted(resp, key=lambda r: r["ts"]):
+        hilos[r["fichero"]].append(r)
+    for hilo in hilos.values():
+        hilo[0].update(primera=True, delta=0, antes=[], rehecha=None)
+        for p, r in zip(hilo, hilo[1:]):
+            r.update(primera=False, delta=r["prefijo"] - p["prefijo"], antes=list(p["tools"].values()), rehecha=None)
+            # Mismo contexto, pero más de la mitad ya no salió de la caché.
+            # Si el prefijo cae mucho es una compactación, no una caché perdida.
+            if p["prefijo"] > 20_000 and r["cr"] < p["prefijo"] / 2 and r["prefijo"] > p["prefijo"] * 0.7:
+                pausa = (r["ts"] - p["ts"]).total_seconds() / 60
+                ttl = 60 if p["cc1"] else 5
+                r["rehecha"] = ("cambio de modelo" if p["modelo"] != r["modelo"]
+                                else "pausa" if pausa >= ttl else "otra causa")
+
+
+def pct(parte, total):
+    return round(100 * parte / total, 1) if total else 0
+
+
+def resumen(resp):
+    if not resp:
+        return None
+    princ = [r for r in resp if not r["sub"]]
+    usd = sum(r["usd"] for r in resp)
+    picos = defaultdict(int)
+    for r in princ:
+        picos[r["sesion"]] = max(picos[r["sesion"]], r["prefijo"])
+    sesiones = len({r["sesion"] for r in resp})
+    return {
+        "coste_usd": round(usd, 2), "peticiones": len(resp), "sesiones": sesiones,
+        "usd_por_peticion": round(usd / len(resp), 4), "usd_por_sesion": round(usd / sesiones, 2),
+        "contexto_medio": round(sum(r["prefijo"] for r in princ) / len(princ)) if princ else 0,
+        "pico_mediano": round(median(picos.values())) if picos else 0,
+        "pct_peticiones_contexto_alto": pct(sum(r["prefijo"] > CONTEXTO_ALTO for r in princ), len(princ)),
+        "pct_coste_entrada_y_escritura": pct(sum(r["entrada"] for r in resp), usd),
+        "pct_coste_lectura_cache": pct(sum(r["lectura"] for r in resp), usd),
+        "pct_coste_salida": pct(sum(r["salida"] for r in resp), usd),
+    }
+
+
+def pico_5h(resp):
+    """Mayor gasto en 5 h seguidas. La ventana oficial puede empezar en otro momento."""
+    filas = sorted((r["ts"], r["usd"]) for r in resp)
+    mejor, suma, i = (0, None), 0, 0
+    for ts, usd in filas:
+        suma += usd
+        while ts - filas[i][0] > timedelta(hours=5):
+            suma -= filas[i][1]
+            i += 1
+        mejor = max(mejor, (suma, filas[i][0]), key=lambda x: x[0])
+    return mejor
+
+
+def grupos(resp, clave):
+    g = defaultdict(list)
+    for r in resp:
+        g[clave(r)].append(r)
+    return sorted(g.items(), key=lambda kv: -sum(r["usd"] for r in kv[1]))
+
+
+def analizar(resp, resultados, lecturas, limites):
+    total = sum(r["usd"] for r in resp)
+    caro = [r for r in resp if r["usd"] > r["alt"] * 1.01]
+    exceso = sum(r["lectura"] * (r["cr"] - CONTEXTO_ALTO) / r["cr"] for r in resp if r["cr"] > CONTEXTO_ALTO)
+    rehechas = [r for r in resp if r["rehecha"]]
+    primeras = [r for r in resp if r["primera"] and not r["sub"]]
+    con_tools = [r for r in resp if r["tools"]]
+    chars, veces = Counter(), Counter()
+    for _, nombre, n in resultados:
+        chars[nombre] += n
+        veces[nombre] += 1
+    repetidas = sum(n - 1 for n in Counter(x[1:] for x in lecturas).values())
+    por_sesion = Counter(r["sesion"] for r in resp)
+    sub = sum(r["usd"] for r in resp if r["sub"])
+    d = {
+        "contexto_alto": {"decide": "programador", "umbral_tokens": CONTEXTO_ALTO,
+                          "usd_lectura_por_encima": round(exceso, 2), "pct_del_coste": pct(exceso, total)},
+        "modelo": {"decide": "programador", "alternativa": MODELO_ALTERNATIVO,
+                   "usd_en_modelos_mas_caros": round(sum(r["usd"] for r in caro), 2),
+                   "usd_mismos_tokens_en_alternativa": round(sum(r["alt"] for r in caro), 2)},
+        "cache_rehecha": {"decide": "según la causa", "veces": len(rehechas),
+                          "usd": round(sum(r["entrada"] for r in rehechas), 2),
+                          "causas_probables": dict(Counter(r["rehecha"] for r in rehechas))},
+        "arranque": {"decide": "programador", "sesiones_nuevas": len(primeras),
+                     "contexto_inicial_mediano": round(median([r["prefijo"] for r in primeras])) if primeras else 0,
+                     "usd_medio_primera_peticion":
+                         round(sum(r["usd"] for r in primeras) / len(primeras), 3) if primeras else 0,
+                     "sesiones_de_menos_de_5_peticiones": sum(n < 5 for n in por_sesion.values())},
+        "salidas_herramientas": {"decide": "agente", "umbral_caracteres": SALIDA_GRANDE,
+                                 "por_encima_del_umbral": sum(n > SALIDA_GRANDE for _, _, n in resultados),
+                                 "por_herramienta": [
+                                     {"herramienta": k, "llamadas": veces[k], "caracteres": n,
+                                      "pct": pct(n, sum(chars.values()))} for k, n in chars.most_common(5)]},
+        "llamadas_en_serie": {"decide": "agente", "respuestas_con_herramientas": len(con_tools),
+                              "pct_con_una_sola": pct(sum(len(r["tools"]) == 1 for r in con_tools), len(con_tools))},
+        "relecturas": {"decide": "agente", "lecturas_read": len(lecturas), "repetidas": repetidas},
+        "subagentes": {"decide": "agente", "usd": round(sub, 2), "pct_del_coste": pct(sub, total)},
+        "mayores_saltos": [
+            {"sesion": r["sesion"][:8], "subagente": r["sub"], "hora": r["ts"].strftime("%Y-%m-%d %H:%M"),
+             "delta": r["delta"], "herramientas_previas": dict(Counter(r["antes"]))}
+            for r in sorted(resp, key=lambda r: -r["delta"])[:5] if r["delta"] > 0],
+        "por_modelo_y_esfuerzo": [
+            {"modelo": k[0], "esfuerzo": k[1], "peticiones": len(v), "coste_usd": round(sum(r["usd"] for r in v), 2)}
+            for k, v in grupos(resp, lambda r: (r["modelo"], r["esfuerzo"]))],
+        "sesiones_mas_caras": [
+            {"sesion": k[:8], "coste_usd": round(sum(r["usd"] for r in v), 2), "peticiones": len(v),
+             "pico_contexto": max(r["prefijo"] for r in v)}
+            for k, v in grupos(resp, lambda r: r["sesion"])[:5]],
+        "limites": None,
+    }
+    if limites is not None:
+        l5, _ = limites
+        usd, inicio = pico_5h(resp)
+        d["limites"] = {"mayor_gasto_5h_usd": round(usd, 2), "desde": inicio.strftime("%Y-%m-%d %H:%M"),
+                        "pct_limite_5h_estimado": pct(usd, l5) if l5 else None}
+    return d
+
+
+def num(n):
+    return f"{n:,.0f}".replace(",", ".")
+
+
+def dec(n, d=2):
+    return f"{n:.{d}f}".replace(".", ",")
+
+
+def imprimir(inf):
+    color = sys.stdout.isatty()
+    titulo = lambda s: print(f"\n\033[1m{s}\033[0m" if color else f"\n{s}")
+    a, p, d = inf["actual"], inf["anterior"], inf["diagnostico"]
+    r = inf["periodos"]
+    titulo("Evolución")
+    print(f"{'':34}{r['anterior']:>26}{r['actual']:>26}")
+    for k, nombre, f in (
+            ("coste_usd", "Coste estimado (USD)", dec), ("peticiones", "Peticiones", num),
+            ("sesiones", "Sesiones", num), ("usd_por_peticion", "USD por petición", lambda n: dec(n, 3)),
+            ("usd_por_sesion", "USD por sesión", dec), ("contexto_medio", "Contexto medio (tokens)", num),
+            ("pico_mediano", "Pico de contexto, mediana", num),
+            ("pct_peticiones_contexto_alto", f"% peticiones > {num(CONTEXTO_ALTO)} tokens", lambda n: dec(n, 1)),
+            ("pct_coste_lectura_cache", "% coste: lectura de caché", lambda n: dec(n, 1)),
+            ("pct_coste_entrada_y_escritura", "% coste: entrada y escritura", lambda n: dec(n, 1)),
+            ("pct_coste_salida", "% coste: salida", lambda n: dec(n, 1))):
+        print(f"{nombre:34}{f(p[k]) if p else '-':>26}{f(a[k]):>26}")
+
+    titulo("Por día")
+    for x in inf["dias"]:
+        print(f"  {x['dia']}  {dec(x['coste_usd']):>8} $  {num(x['peticiones']):>6} pet.  "
+              f"{dec(x['usd_por_peticion'], 3)} $/pet.  contexto medio {num(x['contexto_medio']):>8}")
+
+    c, m, h, q = d["contexto_alto"], d["modelo"], d["cache_rehecha"], d["arranque"]
+    s, l, e, b = d["salidas_herramientas"], d["llamadas_en_serie"], d["relecturas"], d["subagentes"]
+    titulo("Dónde hay margen (periodo actual; los ahorros son máximos y no se suman)")
+    print("Decide el programador:")
+    print(f"  Contexto alto: releer lo que pasa de {num(c['umbral_tokens'])} tokens costó "
+          f"{dec(c['usd_lectura_por_encima'])} $ ({dec(c['pct_del_coste'], 1)} %), sin descontar reinicios")
+    print(f"  Modelo: {dec(m['usd_en_modelos_mas_caros'])} $ en modelos más caros que {m['alternativa']}; "
+          f"los mismos tokens ahí costarían {dec(m['usd_mismos_tokens_en_alternativa'])} $")
+    print(f"  Arranque: {q['sesiones_nuevas']} sesiones nuevas, {num(q['contexto_inicial_mediano'])} tokens iniciales y "
+          f"{dec(q['usd_medio_primera_peticion'], 3)} $ la primera petición; "
+          f"{q['sesiones_de_menos_de_5_peticiones']} con menos de 5 peticiones")
+    print("Decide el agente:")
+    print(f"  Salidas: {s['por_encima_del_umbral']} de más de {num(s['umbral_caracteres'])} caracteres. " +
+          ", ".join(f"{x['herramienta']} {dec(x['pct'], 1)} %" for x in s["por_herramienta"][:3]))
+    print(f"  Llamadas en serie: {dec(l['pct_con_una_sola'], 1)} % de las respuestas con herramientas usan solo una")
+    print(f"  Relecturas con Read: {e['repetidas']} de {e['lecturas_read']}")
+    print(f"  Subagentes: {dec(b['usd'])} $ ({dec(b['pct_del_coste'], 1)} %)")
+    print("Según la causa:")
+    print(f"  Caché rehecha: {h['veces']} veces, {dec(h['usd'])} $ " +
+          ", ".join(f"({k}: {v})" for k, v in h["causas_probables"].items()))
+
+    titulo("Modelo y esfuerzo")
+    for x in d["por_modelo_y_esfuerzo"]:
+        print(f"  {x['modelo']:28}{x['esfuerzo']:10}{num(x['peticiones']):>7} pet.{dec(x['coste_usd']):>10} $")
+    titulo("Sesiones más caras")
+    for x in d["sesiones_mas_caras"]:
+        print(f"  {x['sesion']}  {dec(x['coste_usd']):>8} $  {num(x['peticiones']):>5} pet.  "
+              f"pico {num(x['pico_contexto'])} tokens")
+    titulo("Mayores saltos de contexto (y herramientas usadas justo antes)")
+    for x in d["mayores_saltos"]:
+        antes = ", ".join(f"{k}×{v}" for k, v in x["herramientas_previas"].items()) or "ninguna: prompt o texto inyectado"
+        print(f"  {x['sesion']}  {x['hora']}  +{num(x['delta'])}  {antes}{' (subagente)' if x['subagente'] else ''}")
+    if d["limites"]:
+        x = d["limites"]
+        titulo("Límite de 5 h")
+        est = (f"≈ {dec(x['pct_limite_5h_estimado'], 1)} % del límite estimado"
+               if x["pct_limite_5h_estimado"] is not None else "sin muestra para estimar el porcentaje")
+        print(f"  Mayor gasto en 5 h seguidas: {dec(x['mayor_gasto_5h_usd'])} $ desde {x['desde']} ({est})")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Compara tus últimos días de Claude Code con los anteriores y señala dónde hay margen de ahorro.",
+        epilog="Para interpretarlo con Claude, abre Claude Code en esta carpeta y pregunta: ¿qué hago mal y cómo mejoro?")
+    ap.add_argument("--since-days", type=int, default=7, metavar="N",
+                    help="últimos N días, hoy incluido, frente a los N anteriores (por defecto: 7)")
+    ap.add_argument("--project", default="", metavar="NOMBRE", help="solo ese proyecto (subcadena del directorio)")
+    ap.add_argument("--json", action="store_true", help="salida JSON")
+    args = ap.parse_args()
+    if args.since_days < 1:
+        ap.error("--since-days debe ser 1 o más")
+    if not PROYECTOS.is_dir():
+        sys.exit(f"No existe el directorio: {PROYECTOS}")
+
+    hoy = date.today()
+    corte = hoy - timedelta(days=args.since_days - 1)
+    inicio = corte - timedelta(days=args.since_days)
+    resp, resultados, lecturas = leer(inicio, args.project)
+    encadenar(resp)
+    resp = [r for r in resp if r["ts"].date() >= inicio]
+    if resp:
+        poner_costes(resp)
+    actual = [r for r in resp if r["ts"].date() >= corte]
+    if not actual:
+        print("No hay sesiones con esos filtros.", file=sys.stderr)
+        return
+    limites = None
+    if not args.project:    # el límite es de toda la cuenta: con un solo proyecto engañaría
+        limites = [float(x) if x else None for x in bash(BASH_LIMITES, str(PROYECTOS)).rstrip("\n").split("\t")]
+
+    dias = defaultdict(list)
+    for r in resp:
+        dias[r["ts"].date().isoformat()].append(r)
+    inf = {
+        "periodos": {"anterior": f"{inicio} a {corte - timedelta(days=1)}", "actual": f"{corte} a {hoy}"},
+        "actual": resumen(actual),
+        "anterior": resumen([r for r in resp if r["ts"].date() < corte]),
+        "dias": [{"dia": k, **{c: v for c, v in resumen(x).items()
+                               if c in ("coste_usd", "peticiones", "sesiones", "usd_por_peticion", "contexto_medio")}}
+                 for k, x in sorted(dias.items())],
+        "diagnostico": analizar(actual, [x for x in resultados if x[0].date() >= corte],
+                                [x for x in lecturas if x[0].date() >= corte], limites),
+    }
+    if args.json:
+        print(json.dumps(inf, ensure_ascii=False, indent=2))
+    else:
+        imprimir(inf)
+
+
+if __name__ == "__main__":
+    main()

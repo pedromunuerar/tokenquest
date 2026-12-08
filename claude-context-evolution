@@ -1,0 +1,353 @@
+#!/usr/bin/env bash
+# ~/.claude/bin/claude-context-evolution
+# Uso: claude-context-evolution <session-id | ruta-al-.jsonl> [--raw|--json|--csv|--excel] [--out FICHERO] [--top N]
+# Evolución del contexto turno a turno, con colores y detección de saltos.
+
+set -euo pipefail
+# shellcheck source=claude-comun.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/claude-comun.sh"
+
+PROJECTS_DIR="${HOME}/.claude/projects"
+OUTPUT_MODE="table"   # table | raw | json | csv | excel
+TOP=0
+ARG=""
+OUT_FILE=""
+
+# --- Parseo de argumentos ---
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --raw)   OUTPUT_MODE="raw";   shift ;;
+    --json)  OUTPUT_MODE="json";  shift ;;
+    --csv)   OUTPUT_MODE="csv";   shift ;;
+    --excel) OUTPUT_MODE="excel"; shift ;;
+    --out)   OUT_FILE="${2:-}"; shift 2 ;;
+    --top)   TOP="${2:-5}"; shift 2 ;;
+    -h|--help)
+      cat <<EOF
+Uso: $0 <session-id | ruta-al-.jsonl> [--raw|--json|--csv|--excel] [--out FICHERO] [--top N]
+
+  --raw     TSV crudo por stdout
+  --json    JSON por stdout
+  --csv     CSV por stdout (o a --out)
+  --excel   Genera .xlsx (requiere python3 + openpyxl; si no, cae a .csv)
+  --out F   Escribe la salida a F (por defecto: stdout; excel: exports/<sid>.xlsx)
+  --top N   Solo los N turnos con mayor Δ
+
+Columnas %5H y %SEM: parte del límite de 5 h y semanal del plan que equivale al
+coste de cada turno. Son una estimación.
+EOF
+      exit 0 ;;
+    *) ARG="$1"; shift ;;
+  esac
+done
+
+if [ -z "$ARG" ]; then
+  echo "Uso: $0 <session-id | ruta-al-.jsonl> [--raw|--json|--csv|--excel] [--out FICHERO] [--top N]" >&2
+  exit 1
+fi
+
+# --- Resolver ruta ---
+if [ -f "$ARG" ]; then
+  FILE="$ARG"
+else
+  FILE=$(find "$PROJECTS_DIR" -name "${ARG}*.jsonl" -print -quit 2>/dev/null || true)
+fi
+
+if [ -z "${FILE:-}" ] || [ ! -f "$FILE" ]; then
+  echo "No encuentro la sesión: $ARG" >&2
+  exit 1
+fi
+
+command -v jq >/dev/null || { echo "Error: jq no está instalado." >&2; exit 1; }
+
+calcular_limites
+
+# --- Extracción: TSV con delta real ---
+# Una fila por message.id: las líneas repetidas solo aportan sus tool_use.
+DATA=$(
+jq -nRr '
+  reduce (inputs | fromjson? | select(type=="object")) as $e (
+    { n: 0, prefix: 0, prev_prefix: 0, rows: [], ids: {} };
+    if $e.type == "assistant" and $e.message.usage then
+      ($e.message.id // $e.uuid // "sin-id-\(.n)") as $id
+      | $e.message.usage as $u
+      | [$e.message.content[]? | select(.type=="tool_use") | .name] as $tools
+      | if .ids[$id] != null then
+          .rows[.ids[$id]].tools += $tools
+        else
+          .n += 1
+          | .ids[$id] = (.rows | length)
+          | .prev_prefix = .prefix
+          | .prefix = (($u.cache_creation_input_tokens // 0)
+                     + ($u.cache_read_input_tokens // 0)
+                     + ($u.input_tokens // 0))
+          | .rows += [{
+              n: .n,
+              ts: ($e.timestamp // "" | .[11:19]),
+              kind: "assistant",
+              prefix: .prefix,
+              delta: (.prefix - .prev_prefix),
+              tools: $tools,
+              text: "",
+              model: ($e.message.model // "unknown")
+            }]
+        end
+      # Con varias líneas, vale el usage de la última (como en mensajes_unicos)
+      | .rows[.ids[$id]] += {
+          input: ($u.input_tokens // 0),
+          cache_create: ($u.cache_creation_input_tokens // 0),
+          cache_read: ($u.cache_read_input_tokens // 0),
+          output: ($u.output_tokens // 0),
+          cc5: ($u.cache_creation.ephemeral_5m_input_tokens // 0),
+          cc1: ($u.cache_creation.ephemeral_1h_input_tokens // 0),
+          speed: ($u.speed // ""), geo: ($u.inference_geo // "")
+        }
+    elif $e.type == "user" then
+      .rows += [{
+          n: .n,
+          ts: ($e.timestamp // "" | .[11:19]),
+          kind: "user",
+          input: 0, cache_create: 0, cache_read: 0, output: 0,
+          prefix: .prefix, delta: 0, tools: [],
+          text: (
+            if ($e.message.content | type) == "string" then $e.message.content
+            else ([$e.message.content[]? | select(.type=="text") | .text] | join(" "))
+            end // "" | gsub("<[^>]*>"; "") | gsub("\\s+"; " ") | .[0:70]
+          )
+        }]
+    else . end
+  )
+  | .rows[]
+  | [ .n, .ts, .kind, .input, .cache_create, .cache_read, .output,
+      .prefix, .delta, (.tools | join(",")), .text,
+      .model, .cc5, .cc1, .speed, .geo ] | @tsv
+' "$FILE" \
+| awk -F'\t' -v l5="$LIM_5H" -v ls="$LIM_SEMANA" "$AWK_COSTE"'
+  BEGIN { OFS = "\t" }
+  {
+    usd = ($3 == "assistant") ? coste($12,$4,$5,$13,$14,$6,$7,$15,$16) : 0
+    print $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, sprintf("%.6f", usd),
+      (l5 ? sprintf("%.4f", usd*100/l5) : ""), (ls ? sprintf("%.4f", usd*100/ls) : "")
+  }'
+)
+
+# Totales de la sesión completa, antes de recortar con --top
+IFS=' ' read -r N_TURNOS TOTAL_PREFIJO TOTAL_OUTPUT TOTAL_COSTE < <(
+  awk -F'\t' '$3=="assistant"{n++; p+=$8; o+=$7; c+=$12} END{printf "%d %.0f %.0f %.4f\n", n, p, o, c}' <<< "$DATA")
+
+# --- Modo top ---
+if [ "$TOP" -gt 0 ]; then
+  DATA=$(printf "%s\n" "$DATA" | sort -t$'\t' -k9,9 -rn | head -n "$TOP")
+fi
+
+SID=$(basename "$FILE" .jsonl)
+HEADER=$'n\thora\ttipo\tinput\tcache_create\tcache_read\toutput\tprefijo\tdelta\ttools\ttexto\tcoste\tpct_5h\tpct_semana'
+
+escribir_csv() {
+  printf "%s\n" "${HEADER/coste/coste_usd}" "$DATA" | tsv_a_csv
+}
+
+case "$OUTPUT_MODE" in
+
+  raw)
+    printf "%s\n" "$HEADER"
+    printf "%s\n" "$DATA"
+    ;;
+
+  json)
+    printf "%s\n" "$DATA" | jq -Rs --arg sid "$SID" '
+      split("\n") | map(select(length>0)) | map(split("\t")) | map({
+        n:            (.[0]|tonumber),
+        hora:         .[1],
+        tipo:         .[2],
+        input:        (.[3]|tonumber),
+        cache_create: (.[4]|tonumber),
+        cache_read:   (.[5]|tonumber),
+        output:       (.[6]|tonumber),
+        prefijo:      (.[7]|tonumber),
+        delta:        (.[8]|tonumber),
+        tools:        .[9],
+        texto:        .[10],
+        coste_usd:    (.[11]|tonumber),
+        pct_5h:       (.[12] | if . == "" then null else tonumber end),
+        pct_semana:   (.[13] | if . == "" then null else tonumber end)
+      }) | { session: $sid, turns: . }'
+    ;;
+
+  csv)
+    if [ -n "$OUT_FILE" ]; then
+      escribir_csv > "$OUT_FILE"
+      echo "CSV escrito en: $OUT_FILE" >&2
+    else
+      escribir_csv
+    fi
+    ;;
+
+  excel)
+    if ! command -v python3 >/dev/null; then
+      echo "Aviso: python3 no disponible. Generando CSV en su lugar." >&2
+      OUTPUT_MODE="csv"
+    elif ! python3 -c "import openpyxl" 2>/dev/null; then
+      echo "Aviso: openpyxl no instalado. Instala con: pip install openpyxl" >&2
+      echo "        Generando CSV en su lugar." >&2
+      OUTPUT_MODE="csv"
+    fi
+
+    if [ "$OUTPUT_MODE" = "excel" ]; then
+      mkdir -p exports
+      OUT_FILE="${OUT_FILE:-exports/${SID}.xlsx}"
+      TMP_TSV=$(mktemp)
+      printf "%s\n" "$DATA" > "$TMP_TSV"
+
+      python3 - "$TMP_TSV" "$OUT_FILE" "$SID" <<'PY'
+import sys, csv
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+
+tsv_path, out_path, sid = sys.argv[1], sys.argv[2], sys.argv[3]
+
+wb = Workbook()
+ws = wb.active
+ws.title = "Turnos"
+
+headers = ["#","Hora","Tipo","Input","Cache+","Cache~","Output","Prefijo","Δ","Tools","Texto","Coste $","% 5h","% semana"]
+ws.append(headers)
+for c in range(1, len(headers)+1):
+    cell = ws.cell(row=1, column=c)
+    cell.font = Font(bold=True)
+    cell.fill = PatternFill("solid", fgColor="DDDDDD")
+    cell.alignment = Alignment(horizontal="center")
+
+red_fill = PatternFill("solid", fgColor="FFCCCC")
+yellow_fill = PatternFill("solid", fgColor="FFF2CC")
+
+rows = []
+with open(tsv_path, newline="", encoding="utf-8") as f:
+    for row in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE):
+        if len(row) < 14:
+            continue
+        rows.append(row)
+        n, ts, kind, inp, cc, cr, out, pref, delta, tools, text, cost, pct5, pctsem = row
+        ws.append([int(n), ts, kind, int(inp), int(cc), int(cr), int(out),
+                   int(pref), int(delta), tools, text, float(cost),
+                   float(pct5) if pct5 else None, float(pctsem) if pctsem else None])
+        r = ws.max_row
+        if kind == "assistant":
+            d = int(delta)
+            if d >= 10000:
+                for c in range(1, 15):
+                    ws.cell(row=r, column=c).fill = red_fill
+            elif d >= 3000:
+                for c in range(1, 15):
+                    ws.cell(row=r, column=c).fill = yellow_fill
+        else:
+            for c in range(1, 15):
+                ws.cell(row=r, column=c).font = Font(color="888888", italic=True)
+
+widths = [5, 10, 11, 10, 10, 12, 10, 12, 10, 24, 70, 10, 9, 10]
+for i, w in enumerate(widths, start=1):
+    ws.column_dimensions[get_column_letter(i)].width = w
+
+for r in range(2, ws.max_row + 1):
+    for c in [4, 5, 6, 7, 8, 9]:
+        ws.cell(row=r, column=c).number_format = '#,##0'
+    ws.cell(row=r, column=12).number_format = '"$"#,##0.0000'
+    for c in [13, 14]:
+        ws.cell(row=r, column=c).number_format = '0.00"%"'
+
+# Resumen
+ws2 = wb.create_sheet("Resumen")
+total_pref = sum(int(row[7]) for row in rows if row[2] == "assistant")
+total_out = sum(int(row[6]) for row in rows)
+n_turns = sum(1 for row in rows if row[2] == "assistant")
+ws2.append(["Sesión", sid])
+ws2.append(["Turnos assistant", n_turns])
+ws2.append(["Prefijo acumulado", total_pref])
+ws2.append(["Output acumulado", total_out])
+ws2.append(["Coste estimado $", sum(float(row[11]) for row in rows)])
+ws2.cell(row=5, column=2).number_format = '"$"#,##0.0000'
+for c in range(1, 3):
+    ws2.cell(row=1, column=c).font = Font(bold=True)
+for r in range(2, 5):
+    ws2.cell(row=r, column=2).number_format = '#,##0'
+ws2.column_dimensions['A'].width = 22
+ws2.column_dimensions['B'].width = 20
+
+wb.save(out_path)
+print(f"Excel escrito en: {out_path}")
+PY
+
+      rm -f "$TMP_TSV"
+    else
+      # Fallback a CSV
+      OUT_FILE="${OUT_FILE:-exports/${SID}.csv}"
+      mkdir -p "$(dirname "$OUT_FILE")"
+      escribir_csv > "$OUT_FILE"
+      echo "CSV escrito en: $OUT_FILE" >&2
+    fi
+    ;;
+
+  table|*)
+    # --- Modo visual ---
+    C_RESET=$'\033[0m'
+    C_DIM=$'\033[2m'
+    C_CYAN=$'\033[36m'
+    C_YELLOW=$'\033[33m'
+    C_RED=$'\033[31m'
+    C_BOLD=$'\033[1m'
+    C_GREY=$'\033[90m'
+
+    echo
+    printf "%sSesión:%s %s\n" "$C_BOLD" "$C_RESET" "$SID"
+    printf "%sTurnos assistant:%s %s   %sPrefijo acumulado:%s %s tok   %sOutput:%s %s tok   %sCoste:%s %s\$\n" \
+      "$C_DIM" "$C_RESET" "$N_TURNOS" \
+      "$C_DIM" "$C_RESET" "$(fmt_num "$TOTAL_PREFIJO")" \
+      "$C_DIM" "$C_RESET" "$(fmt_num "$TOTAL_OUTPUT")" \
+      "$C_DIM" "$C_RESET" "$TOTAL_COSTE"
+    imprimir_limites
+
+    printf "%s%3s  %-8s %-9s %9s %9s %10s %8s %10s %9s %9s %7s %7s  %-22s %s%s\n" \
+      "$C_BOLD" "#" "HORA" "TIPO" "INPUT" "CACHE+" "CACHE~" "OUTPUT" "PREFIJO" " Δ" "COSTE" "%5H" "%SEM" "TOOLS" "TEXTO" "$C_RESET"
+    printf "%s%s%s\n" "$C_GREY" "$(printf '─%.0s' {1..156})" "$C_RESET"
+
+    printf "%s\n" "$DATA" | tr '\t' '\037' \
+      | while IFS=$'\037' read -r n ts kind input cc cr out prefix delta tools text cost pct5 pctsem; do
+      f_input=$(fmt_num "$input")
+      f_cc=$(fmt_num "$cc")
+      f_cr=$(fmt_num "$cr")
+      f_out=$(fmt_num "$out")
+      f_prefix=$(fmt_num "$prefix")
+      f_delta=$(fmt_num "$delta")
+
+      if [ "$kind" = "assistant" ]; then
+        if   [ "$delta" -ge 10000 ]; then d_color="$C_RED"
+        elif [ "$delta" -ge 3000  ]; then d_color="$C_YELLOW"
+        else                               d_color="$C_DIM"
+        fi
+        row_color=""
+      else
+        d_color="$C_GREY"
+        row_color="$C_GREY"
+      fi
+
+      f_cost=""; f_pct5=""; f_pctsem=""
+      if [ "$kind" = "assistant" ]; then
+        f_cost="$(printf '%.4f' "$cost")\$"
+        f_pct5=$(fmt_pct "$pct5")
+        f_pctsem=$(fmt_pct "$pctsem")
+      fi
+
+      mark=""
+      [ "$kind" = "assistant" ] && [ "$delta" -ge 10000 ] && mark=" ⚠"
+
+      printf "%s%3s  %-8s %-9s %9s %9s %10s %8s %s%10s%s %s%9s%s %9s %7s %7s  %-22s %s%s\n" \
+        "$row_color" \
+        "$n" "$ts" "$kind" "$f_input" "$f_cc" "$f_cr" "$f_out" \
+        "$C_CYAN" "$f_prefix" "$C_RESET" \
+        "$d_color" "$f_delta$mark" "$C_RESET$row_color" \
+        "$f_cost" "$f_pct5" "$f_pctsem" \
+        "${tools:0:22}" "${text:0:60}" "$C_RESET"
+    done
+    ;;
+esac
