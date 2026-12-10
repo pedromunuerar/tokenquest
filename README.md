@@ -34,6 +34,31 @@ La consulta gasta tokens de tu cuenta, y Claude recibe las cifras del diagnósti
 
 De momento, el diagnóstico solo cubre Claude Code, no opencode.
 
+### Indicadores, nivel y logros
+
+```bash
+./claude-gamificacion                  # últimos 7 días
+./claude-gamificacion --since-days 30 --project mi-web
+```
+
+Cuatro paneles, cada uno con quién decide ese gasto:
+
+1. **Peso muerto**: tokens fijos al arrancar (system prompt, herramientas, MCP, instrucciones y skills), qué parte del contexto reenviado suponen y avisos cuando suben de golpe, con las herramientas nuevas.
+2. **Bolas de nieve**: cuántas peticiones y cuánto coste dispara cada prompt tuyo, por tipo de prompt, y los peores casos (sin mostrar su texto).
+3. **Herramientas**: qué herramienta llena el contexto en cada proyecto, cuántas veces se reenvía su salida y cuánto cuesta.
+4. **Higiene de contexto**: a qué altura cierras o compactas, cuánto se delega en subagentes y una puntuación de 0 a 100 por sesión.
+
+Ganas XP por cada prompt resuelto sin bola de nieve y con el contexto bajo 150.000 tokens, y por cada sesión cerrada o compactada a tiempo: subir de nivel no depende de gastar más. La racha cuenta los días seguidos de uso con una puntuación de 70 o más. Los desgloses son estimaciones y que un prompt causara el gasto es una inferencia.
+
+### Herramientas, MCP y skills: cargadas frente a usadas
+
+```bash
+./claude-herramientas                  # últimos 7 días
+./claude-herramientas --since-days 30 --project mi-web --top 30
+```
+
+Compara lo que viaja en cada petición (herramientas del sistema, herramientas e instrucciones de cada servidor MCP, listado de skills y tipos de subagente) con lo que de verdad se llama, y estima cuánto cuesta reenviar lo que no se usa. Muestra un resumen por categoría, cada servidor MCP con sus herramientas usadas, la tabla de lo que más cuesta sin usarse, la lista de lo cargado y nunca usado, y lo que sí se usa (separando las skills que invocas tú con `/skill` de las que invoca el agente). Los tokens de cada definición son una estimación y que quitar algo ahorre su arrastre es una inferencia: puede hacer falta otro día.
+
 ### Ver el contexto mientras trabajas
 
 `claude-statusline` es una barra de estado para Claude Code en la terminal. Muestra el contexto real y avisa al pasar de 150.000 tokens. Pídele a Claude que la instale, o cópiala a `~/.claude/` y añade esto a `~/.claude/settings.json`:

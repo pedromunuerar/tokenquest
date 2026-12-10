@@ -16,6 +16,8 @@ Desde la raíz del repositorio:
 ./claude-diagnostico --since-days 14  # o el periodo que pida; --project NOMBRE para un proyecto
 ```
 
+Para ver qué prompts disparan bucles largos, qué herramienta llena el contexto o si el peso fijo ha subido, añade `./claude-gamificacion --json` (mismas opciones). Para saber qué MCP, skills o herramientas están cargados sin usarse y cuánto cuesta arrastrarlos, `./claude-herramientas --json` (mismas opciones).
+
 Si un periodo tiene muy pocos datos, prueba otro corte o compara por días. Solo si hace falta explicar una sesión cara, usa `./claude-context-evolution <id> --top 5`. No vuelques los JSONL: gastan tokens y contienen datos privados.
 
 Antes de proponer ajustes, mira lo que ya existe, sin imprimir ficheros enteros que puedan tener secretos:

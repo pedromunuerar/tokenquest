@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""Uso de herramientas del sistema, MCP, skills y tipos de subagente en Claude Code.
+
+Compara lo que estaba cargado en el contexto con lo que se usó, y estima cuánto
+cuesta reenviar en cada petición lo que nunca se llama.
+
+Fuentes (por JSONL, incluidos los de subagentes):
+  - api-request-shape / api-request: definición completa de cada herramienta enviada en
+    cada petición (sistema, MCP y diferidas ya buscadas con ToolSearch).
+  - adjuntos skill_listing, deferred_tools_delta, mcp_instructions_delta y
+    agent_listing_delta: skills, nombres de herramientas diferidas, instrucciones de los
+    servidores MCP y tipos de subagente que se anuncian al modelo.
+  - tool_use del asistente (Skill, Agent, ToolSearch...) y comandos /skill del programador.
+
+Los tokens de cada definición se estiman a partir de caracteres (CHARS_POR_TOKEN). El
+coste de arrastre aplica a esos tokens el precio de la petición: escritura de caché en la
+primera petición del hilo y lectura de caché en las siguientes. Es una estimación.
+Solo muestra nombres y medidas: no incluye prompts, comandos ni contenido de ficheros.
+"""
+
+import argparse
+import importlib.util
+import json
+import re
+import sys
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+AQUI = Path(__file__).resolve().parent
+PROYECTOS = Path.home() / ".claude" / "projects"
+
+# Reutiliza lectura de usage, precios y formato de claude-diagnostico
+_cargador = SourceFileLoader("claude_diagnostico", str(AQUI / "claude-diagnostico"))
+_spec = importlib.util.spec_from_loader(_cargador.name, _cargador)
+diag = importlib.util.module_from_spec(_spec)
+_cargador.exec_module(diag)
+num, dec = diag.num, diag.dec
+
+CHARS_POR_TOKEN = 3.3   # el mismo calibrado que claude-gamificacion
+IGNORADAS = {"DeferredToolPlaceholder"}   # marcador interno: el modelo nunca debe llamarlo
+
+CATEGORIAS = ("sistema", "mcp", "skill", "subagente")
+NOMBRE_CAT = {"sistema": "Herramientas del sistema", "mcp": "Herramientas MCP",
+              "skill": "Skills", "subagente": "Tipos de subagente"}
+QUIEN = {"sistema": "las trae el cliente; el agente decide usarlas",
+         "mcp": "las cargas tú al configurar el servidor; el agente decide usarlas",
+         "skill": "las instalas tú; las invocas tú (/skill) o el agente (Skill)",
+         "subagente": "los defines tú o el cliente; el agente decide lanzarlos"}
+
+
+def tok(chars):
+    return chars / CHARS_POR_TOKEN
+
+
+def servidor_mcp(nombre):
+    """mcp__servidor__herramienta -> servidor."""
+    return nombre.split("__")[1] if nombre.startswith("mcp__") and nombre.count("__") >= 2 else None
+
+
+def normalizar_servidor(nombre):
+    """'claude.ai Claude Docs' -> 'claude_ai_Claude_Docs', como en el prefijo de sus herramientas."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", nombre)
+
+
+def clave(nombre):
+    """(categoría, nombre) de una herramienta por su nombre."""
+    return ("mcp" if servidor_mcp(nombre) else "sistema", nombre)
+
+
+def trocear_listado(contenido, nombres):
+    """Caracteres de cada entrada de un listado '- nombre: descripción'."""
+    pos = []
+    for n in nombres:
+        m = re.search(r"^- " + re.escape(n) + r"[:\s]", contenido, re.M)
+        pos.append((m.start() if m else None, n))
+    validas = sorted(p for p in pos if p[0] is not None)
+    tam = {}
+    for i, (ini, n) in enumerate(validas):
+        fin = validas[i + 1][0] if i + 1 < len(validas) else len(contenido)
+        tam[n] = fin - ini
+    for p, n in pos:
+        tam.setdefault(n, len(n) + 4)
+    return tam
+
+
+def leer(proyecto):
+    """Lee todas las sesiones. Devuelve (respuestas, hilos, formas)."""
+    filtro = re.sub(r"[^a-zA-Z0-9]", "-", proyecto).lower()
+    respuestas, hilos, formas = {}, {}, {}
+    for f in sorted(PROYECTOS.rglob("*.jsonl")):
+        rel = f.relative_to(PROYECTOS)
+        if filtro not in rel.parts[0].lower():
+            continue
+        sub = "subagents" in rel.parts
+        h = hilos[str(f)] = {"sesion": rel.parts[1] if sub else f.stem, "sub": sub, "proyecto": rel.parts[0],
+                             "peticiones": [], "eventos": [], "usos": [], "buscadas": []}
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for linea in fh:
+                try:
+                    d = json.loads(linea)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                t = d.get("type")
+                if t == "api-request-shape" and isinstance(d.get("shape"), dict):
+                    formas[d.get("shapeHash")] = {
+                        x.get("name", "?"): len(json.dumps(x, ensure_ascii=False))
+                        for x in d["shape"].get("tools") or [] if isinstance(x, dict)}
+                    continue
+                try:
+                    ts = datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).astimezone()
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                if t == "api-request" and d.get("shapeHash"):
+                    h["peticiones"].append((ts, d["shapeHash"]))
+                    continue
+                if t == "attachment":
+                    leer_adjunto(h, ts, d.get("attachment") or {})
+                    continue
+                m = d.get("message")
+                if not isinstance(m, dict):
+                    continue
+                bloques = m.get("content")
+                bloques = [b for b in bloques if isinstance(b, dict)] if isinstance(bloques, list) else []
+                if t == "assistant":
+                    for b in bloques:
+                        if b.get("type") == "tool_use":
+                            leer_uso(h, ts, b)
+                    if m.get("usage") and m.get("model") != "<synthetic>":
+                        diag.anotar(respuestas, m, d, ts, str(f), h["sesion"], sub, bloques)
+                elif t == "user" and not sub and not d.get("isMeta"):
+                    c = m.get("content")
+                    textos = [c] if isinstance(c, str) else [b.get("text", "") for b in bloques if b.get("type") == "text"]
+                    for x in textos:
+                        for cmd in re.findall(r"<command-name>/([^<\s]+)</command-name>", x):
+                            h["usos"].append((ts, ("skill?", cmd), "programador"))
+    for r in respuestas.values():
+        r["proyecto"] = hilos[r["fichero"]]["proyecto"]
+    return list(respuestas.values()), hilos, formas
+
+
+def leer_adjunto(h, ts, a):
+    """Lo que el cliente anuncia al modelo fuera de la lista de herramientas."""
+    ev = h["eventos"]
+    tipo = a.get("type")
+    if tipo == "skill_listing":
+        nombres = [n for n in a.get("names") or [] if isinstance(n, str)]
+        for n, chars in trocear_listado(str(a.get("content") or ""), nombres).items():
+            ev.append((ts, ("skill", n), chars))
+    elif tipo == "deferred_tools_delta":
+        for n in a.get("addedNames") or []:
+            ev.append((ts, ("diferida", n), len(n) + 1))
+        for n in a.get("removedNames") or []:
+            ev.append((ts, ("diferida", n), None))
+    elif tipo == "mcp_instructions_delta":
+        for n, bloque in zip(a.get("addedNames") or [], a.get("addedBlocks") or []):
+            ev.append((ts, ("instrucciones", normalizar_servidor(n)), len(str(bloque))))
+        for n in a.get("removedNames") or []:
+            ev.append((ts, ("instrucciones", normalizar_servidor(n)), None))
+    elif tipo == "agent_listing_delta":
+        tipos = [n for n in a.get("addedTypes") or [] if isinstance(n, str)]
+        tam = trocear_listado("\n".join(map(str, a.get("addedLines") or [])), tipos)
+        for n in tipos:
+            ev.append((ts, ("subagente", n), tam[n]))
+        for n in a.get("removedTypes") or []:
+            ev.append((ts, ("subagente", n), None))
+
+
+def leer_uso(h, ts, b):
+    nombre = b.get("name", "?")
+    e = b.get("input") if isinstance(b.get("input"), dict) else {}
+    h["usos"].append((ts, clave(nombre), "agente"))
+    if nombre == "Skill" and e.get("skill"):
+        h["usos"].append((ts, ("skill", str(e["skill"]).lstrip("/")), "agente"))
+    elif nombre in ("Agent", "Task"):
+        h["usos"].append((ts, ("subagente", str(e.get("subagent_type") or "general-purpose")), "agente"))
+    elif nombre == "ToolSearch":
+        q = str(e.get("query") or "")
+        if q.startswith("select:"):
+            h["buscadas"] += [(ts, n.strip()) for n in q[7:].split(",") if n.strip()]
+
+
+def precios(resp):
+    """USD por token de entrada escrito en caché y leído de caché, por respuesta."""
+    for r in resp:
+        esc = r["entrada"] / (r["inp"] + r["cc"]) if r["inp"] + r["cc"] else 0
+        r["p_escr"] = esc
+        r["p_lect"] = r["lectura"] / r["cr"] if r["cr"] else esc
+
+
+def nuevo():
+    return {"peticiones": 0, "tokens_max": 0, "tok_pet": 0.0, "usd": 0.0, "usd_sin_uso": 0.0, "pet_sin_uso": 0,
+            "sesiones_cargada": set(), "sesiones_usada": set(), "usos": Counter(), "proyectos": set()}
+
+
+def analizar(resp, hilos, formas, corte):
+    """Arrastre (lo que se reenvía en cada petición) frente a uso, por elemento y por sesión."""
+    por_fichero = defaultdict(list)
+    for r in resp:
+        por_fichero[r["fichero"]].append(r)
+
+    # Usos por sesión (principal + subagentes): una herramienta usada en un subagente cuenta en su sesión
+    usadas = defaultdict(set)
+    skills_conocidas = set()
+    for h in hilos.values():
+        skills_conocidas |= {e[1][1] for e in h["eventos"] if e[1][0] == "skill"}
+    for h in hilos.values():
+        for ts, k, quien in h["usos"]:
+            if k[0] == "skill?":
+                if k[1] not in skills_conocidas:
+                    continue   # /clear, /compact... no son skills
+                k = ("skill", k[1])
+            usadas[h["sesion"]].add(k)
+
+    elementos = defaultdict(nuevo)
+    sesiones_periodo = set()
+    usd_total, n_pet = 0.0, 0
+    for fichero, h in hilos.items():
+        reqs = sorted(por_fichero.get(fichero, []), key=lambda r: r["ts"])
+        pets = sorted(h["peticiones"])
+        marcas = [p[0] for p in pets]
+        eventos = sorted(h["eventos"], key=lambda e: e[0])
+        activos, i_ev = {}, 0
+        s = h["sesion"]
+        for n, r in enumerate(reqs):
+            while i_ev < len(eventos) and eventos[i_ev][0] <= r["ts"]:
+                _, k, chars = eventos[i_ev]
+                if chars is None:
+                    activos.pop(k, None)
+                else:
+                    activos[k] = chars
+                i_ev += 1
+            if r["ts"].date() < corte:
+                continue
+            sesiones_periodo.add(s)
+            usd_total += r["usd"]
+            n_pet += 1
+            precio = r["p_escr"] if n == 0 else r["p_lect"]
+            carga = dict(activos)
+            j = bisect_right(marcas, r["ts"]) - 1
+            if j >= 0 and pets[j][1] in formas:
+                for nombre, chars in formas[pets[j][1]].items():
+                    if nombre in IGNORADAS:
+                        continue
+                    carga.pop(("diferida", nombre), None)   # ya va con su definición completa
+                    carga[clave(nombre)] = chars
+            for k, chars in carga.items():
+                if k[0] == "diferida":
+                    k = clave(k[1])
+                    k = (k[0], k[1], "diferida")
+                x = elementos[k]
+                t = tok(chars)
+                x["peticiones"] += 1
+                x["tokens_max"] = max(x["tokens_max"], t)
+                x["tok_pet"] += t
+                x["usd"] += t * precio
+                x["sesiones_cargada"].add(s)
+                x["proyectos"].add(h["proyecto"])
+                if k[0] == "instrucciones":
+                    sin_uso = k[1] not in {servidor_mcp(u[1]) for u in usadas[s]}
+                else:
+                    sin_uso = k[:2] not in usadas[s]
+                if sin_uso:
+                    x["usd_sin_uso"] += t * precio
+                    x["pet_sin_uso"] += 1
+        for ts, k, quien in h["usos"]:
+            if ts.date() < corte:
+                continue
+            if k[0] == "skill?":
+                if k[1] not in skills_conocidas:
+                    continue
+                k = ("skill", k[1])
+            x = elementos[k]
+            x["usos"][quien] += 1
+            x["sesiones_usada"].add(s)
+            x["proyectos"].add(h["proyecto"])
+
+    # Herramientas buscadas con ToolSearch y nunca llamadas en esa sesión
+    buscadas_sin_uso = Counter()
+    for h in hilos.values():
+        for ts, n in h["buscadas"]:
+            if ts.date() >= corte and clave(n) not in usadas[h["sesion"]]:
+                buscadas_sin_uso[n] += 1
+
+    return construir_informe(elementos, sesiones_periodo, usd_total, n_pet, buscadas_sin_uso)
+
+
+def construir_informe(elementos, sesiones_periodo, usd_total, n_pet, buscadas_sin_uso):
+    usd_instrucciones = 0.0
+    filas, servidores = [], defaultdict(lambda: {"herramientas": 0, "usadas": 0, "usd": 0.0, "usd_sin_uso": 0.0,
+                                                 "tokens_instrucciones": 0, "usos": 0})
+    # Une la forma diferida (solo nombre) con la completa (definición enviada)
+    unidos = {}
+    for k, x in elementos.items():
+        cat, nombre = k[0], k[1]
+        if cat == "instrucciones":
+            sv = servidores[nombre]
+            sv["tokens_instrucciones"] = max(sv["tokens_instrucciones"], round(x["tokens_max"]))
+            sv["usd"] += x["usd"]
+            sv["usd_sin_uso"] += x["usd_sin_uso"]
+            usd_instrucciones += x["usd"]
+            continue
+        u = unidos.setdefault((cat, nombre), {**nuevo(), "diferida": False, "completa": False})
+        if len(k) == 3:
+            u["diferida"] = True
+        elif x["peticiones"]:
+            u["completa"] = True
+        for c in ("peticiones", "pet_sin_uso"):
+            u[c] += x[c]
+        for c in ("usd", "usd_sin_uso", "tok_pet"):
+            u[c] += x[c]
+        if len(k) == 2:
+            u["tokens_max"] = max(u["tokens_max"], x["tokens_max"])
+        for c in ("sesiones_cargada", "sesiones_usada", "proyectos"):
+            u[c] |= x[c]
+        u["usos"] += x["usos"]
+
+    for (cat, nombre), u in unidos.items():
+        if cat in ("skill", "subagente"):
+            estado = "listado"
+        else:
+            estado = "completa+diferida" if u["diferida"] and u["completa"] else "completa" if u["completa"] \
+                else "diferida" if u["diferida"] else "—"
+        f = {"categoria": cat, "nombre": nombre, "carga": estado,
+             "tokens_definicion": round(u["tokens_max"]) if u["completa"] or cat in ("skill", "subagente") else None,
+             "sesiones_cargada": len(u["sesiones_cargada"]), "sesiones_usada": len(u["sesiones_usada"]),
+             "usos_agente": u["usos"]["agente"], "usos_programador": u["usos"]["programador"],
+             "peticiones_arrastrada": u["peticiones"], "tok_pet": u["tok_pet"], "usd_arrastre": round(u["usd"], 4),
+             "usd_sin_uso": round(u["usd_sin_uso"], 4),
+             "pct_sesiones_sin_uso": round(100 * (1 - len(u["sesiones_usada"] & u["sesiones_cargada"])
+                                                  / len(u["sesiones_cargada"])), 1) if u["sesiones_cargada"] else None,
+             "fuera_de_contexto": not u["sesiones_cargada"]}
+        f["nunca_usada"] = f["sesiones_cargada"] > 0 and not u["sesiones_usada"]
+        filas.append(f)
+        sv = servidor_mcp(nombre)
+        if sv:
+            s = servidores[sv]
+            s["herramientas"] += 1
+            s["usadas"] += bool(u["sesiones_usada"])
+            s["usos"] += sum(u["usos"].values())
+            s["usd"] += u["usd"]
+            s["usd_sin_uso"] += u["usd_sin_uso"]
+    filas.sort(key=lambda f: (-f["usd_sin_uso"], -f["usd_arrastre"], f["nombre"]))
+
+    resumen = []
+    for cat in CATEGORIAS:
+        fs = [f for f in filas if f["categoria"] == cat and f["sesiones_cargada"]]
+        if not fs:
+            continue
+        usd = sum(f["usd_arrastre"] for f in fs)
+        sin = sum(f["usd_sin_uso"] for f in fs)
+        resumen.append({"categoria": cat, "cargadas": len(fs), "usadas": sum(not f["nunca_usada"] for f in fs),
+                        "tokens_medios_por_peticion": round(sum(f.pop("tok_pet") for f in fs) / n_pet) if n_pet else 0,
+                        "usd_arrastre": round(usd, 4), "usd_sin_uso": round(sin, 4),
+                        "pct_coste_total": round(100 * usd / usd_total, 1) if usd_total else 0,
+                        "quien_decide": QUIEN[cat]})
+    for f in filas:
+        f.pop("tok_pet", None)
+    usd_arrastre = sum(x["usd_arrastre"] for x in resumen) + usd_instrucciones
+    return {
+        "sesiones": len(sesiones_periodo),
+        "usd_total_periodo": round(usd_total, 4),
+        "usd_arrastre": round(usd_arrastre, 4),
+        "resumen": resumen,
+        "mcp_servidores": sorted(({"servidor": k, **{c: round(v, 4) if isinstance(v, float) else v for c, v in s.items()}}
+                                  for k, s in servidores.items()), key=lambda s: -s["usd"]),
+        "elementos": filas,
+        "buscadas_sin_usar": dict(buscadas_sin_uso.most_common()),
+        "peticiones": n_pet,
+    }
+
+
+# --- Salida ---
+
+def imprimir(inf, top):
+    color = sys.stdout.isatty()
+    c = (lambda cod, s: f"\033[{cod}m{s}\033[0m") if color else (lambda cod, s: s)
+    titulo = lambda s: print("\n" + c("1", s))
+    print(f"{inf['periodo']}  ·  {inf['sesiones']} sesiones  ·  coste estimado {dec(inf['usd_total_periodo'])} $  ·  "
+          f"arrastre de definiciones ≈ {dec(inf['usd_arrastre'])} $")
+
+    titulo("1. Qué se carga y qué se usa")
+    print(f"  {'':26}{'cargadas':>9}{'usadas':>8}{'tok./pet.':>11}{'arrastre':>11}{'sin uso':>10}{'% coste':>9}")
+    for x in inf["resumen"]:
+        print(f"  {NOMBRE_CAT[x['categoria']]:26}{x['cargadas']:>9}{x['usadas']:>8}{num(x['tokens_medios_por_peticion']):>11}"
+              f"{dec(x['usd_arrastre']):>9} ${dec(x['usd_sin_uso']):>8} ${dec(x['pct_coste_total'], 1):>7} %")
+    for x in inf["resumen"]:
+        print(c("2", f"    {NOMBRE_CAT[x['categoria']]}: {x['quien_decide']}"))
+
+    if inf["mcp_servidores"]:
+        titulo("2. Servidores MCP  ·  decide el programador")
+        for s in inf["mcp_servidores"]:
+            marca = c("31", "  ✗ nunca usado") if s["usadas"] == 0 and s["herramientas"] else ""
+            print(f"  {s['servidor']:34}{s['usadas']:>3}/{s['herramientas']:<3} herr. usadas  {s['usos']:>5} llamadas  "
+                  f"instrucciones {num(s['tokens_instrucciones']):>6} tok.  arrastre {dec(s['usd']):>7} $  "
+                  f"sin uso {dec(s['usd_sin_uso']):>7} ${marca}")
+
+    titulo(f"3. Lo que más cuesta sin usarse (top {top})")
+    print(f"  {'nombre':40}{'tipo':11}{'carga':18}{'tok.':>7}{'ses. carg.':>11}{'usada':>7}{'usos':>6}"
+          f"{'arrastre':>11}{'sin uso':>10}")
+    for f in [f for f in inf["elementos"] if f["sesiones_cargada"]][:top]:
+        usos = f["usos_agente"] + f["usos_programador"]
+        linea = (f"  {f['nombre'][:39]:40}{f['categoria']:11}{f['carga']:18}"
+                 f"{num(f['tokens_definicion']) if f['tokens_definicion'] is not None else '—':>7}"
+                 f"{f['sesiones_cargada']:>11}{f['sesiones_usada']:>7}{usos:>6}"
+                 f"{dec(f['usd_arrastre'], 3):>9} ${dec(f['usd_sin_uso'], 3):>8} $")
+        print(c("31", linea) if f["nunca_usada"] else c("33", linea) if f["pct_sesiones_sin_uso"] >= 80 else linea)
+
+    nunca = defaultdict(list)
+    for f in inf["elementos"]:
+        if f["nunca_usada"]:
+            nunca[f["categoria"]].append(f["nombre"])
+    if nunca:
+        titulo("4. Cargadas y nunca usadas en el periodo")
+        for cat in CATEGORIAS:
+            if nunca[cat]:
+                print(f"  {NOMBRE_CAT[cat]} ({len(nunca[cat])}): " + ", ".join(sorted(nunca[cat])))
+
+    usadas = [f for f in inf["elementos"] if f["usos_agente"] + f["usos_programador"]]
+    if usadas:
+        titulo("5. Lo que sí se usa")
+        for cat in CATEGORIAS:
+            fs = sorted((f for f in usadas if f["categoria"] == cat),
+                        key=lambda f: -(f["usos_agente"] + f["usos_programador"]))
+            if fs:
+                print(f"  {NOMBRE_CAT[cat]}: " + ", ".join(
+                    f"{f['nombre']}×{f['usos_agente'] + f['usos_programador']}"
+                    + (f" (tú {f['usos_programador']})" if f["usos_programador"] else "")
+                    + (c("2", " [no cargada]") if f["fuera_de_contexto"] else "") for f in fs[:15]))
+    if inf["buscadas_sin_usar"]:
+        print("  Buscadas con ToolSearch y no llamadas: " +
+              ", ".join(f"{k}×{v}" for k, v in inf["buscadas_sin_usar"].items()))
+    print(c("2", "\n  Tokens ≈ caracteres / 3,3. Arrastre = tokens × precio de cada petición (escritura de caché la "
+                 "primera, lectura después). «Sin uso» = arrastre en sesiones donde no se llamó. Es una estimación: "
+                 "quitarla no ahorra exactamente esa cifra."))
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Herramientas del sistema, MCP, skills y subagentes: cuáles están en el contexto, "
+                    "cuáles se usan y cuánto cuesta arrastrar las que no.",
+        epilog="Los tokens de cada definición se estiman (≈ 3,3 caracteres por token). Que quitar una "
+               "herramienta ahorre su arrastre es una inferencia: el modelo podría necesitarla otro día.")
+    ap.add_argument("--since-days", type=int, default=7, metavar="N", help="últimos N días (por defecto: 7)")
+    ap.add_argument("--project", default="", metavar="NOMBRE", help="solo ese proyecto (subcadena del directorio)")
+    ap.add_argument("--top", type=int, default=20, metavar="N", help="filas de la tabla de elementos (por defecto: 20)")
+    ap.add_argument("--json", action="store_true", help="salida JSON")
+    args = ap.parse_args()
+    if args.since_days < 1:
+        ap.error("--since-days debe ser 1 o más")
+    if not PROYECTOS.is_dir():
+        sys.exit(f"No existe el directorio: {PROYECTOS}")
+
+    resp, hilos, formas = leer(args.project)
+    if not resp:
+        print("No hay sesiones con esos filtros.", file=sys.stderr)
+        return
+    diag.poner_costes(resp)
+    precios(resp)
+    corte = date.today() - timedelta(days=args.since_days - 1)
+    inf = {"periodo": f"{corte} a {date.today()}", **analizar(resp, hilos, formas, corte)}
+    if not inf["sesiones"]:
+        print("No hay sesiones en el periodo.", file=sys.stderr)
+        return
+    if not formas:
+        print("Aviso: no hay registros api-request-shape; las herramientas del sistema y MCP no tienen peso.",
+              file=sys.stderr)
+    if args.json:
+        print(json.dumps(inf, ensure_ascii=False, indent=2, default=str))
+    else:
+        imprimir(inf, args.top)
+
+
+if __name__ == "__main__":
+    main()

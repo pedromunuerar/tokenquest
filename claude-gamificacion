@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""Indicadores de buenas prácticas con Claude Code, con puntos, nivel, racha y logros.
+
+Cuatro paneles:
+  1. Peso muerto: contexto fijo (system prompt, herramientas, MCP, instrucciones) frente al útil.
+  2. Bolas de nieve: cuántas peticiones y cuánto coste dispara cada prompt del programador.
+  3. Herramientas: qué herramienta llena el contexto en cada proyecto y cuánto cuesta reenviarlo.
+  4. Higiene de contexto: a qué altura se cierra o compacta y cuánto se delega en subagentes.
+
+Solo muestra medidas: no incluye el texto de prompts, comandos ni ficheros.
+Los tokens de cada petición se miden; los desgloses por componente o herramienta se
+estiman a partir de caracteres (CHARS_POR_TOKEN) y se presentan como estimación.
+"""
+
+import argparse
+import importlib.util
+import json
+import re
+import sys
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from datetime import date, timedelta
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from statistics import median
+
+AQUI = Path(__file__).resolve().parent
+PROYECTOS = Path.home() / ".claude" / "projects"
+
+# Reutiliza lectura, precios y formato de claude-diagnostico
+_cargador = SourceFileLoader("claude_diagnostico", str(AQUI / "claude-diagnostico"))
+_spec = importlib.util.spec_from_loader(_cargador.name, _cargador)
+diag = importlib.util.module_from_spec(_spec)
+_cargador.exec_module(diag)
+num, dec, pct = diag.num, diag.dec, diag.pct
+
+CONTEXTO_ALTO = diag.CONTEXTO_ALTO   # 150.000 tokens, el mismo umbral que claude-statusline
+SALIDA_GRANDE = diag.SALIDA_GRANDE   # 20.000 caracteres
+CHARS_POR_TOKEN = 3.3                # calibrado con el prefijo real de la primera petición
+BOLA_DE_NIEVE = 25                   # peticiones disparadas por un solo prompt
+SALTO_PESO_FIJO = 5_000              # tokens de más frente a las sesiones anteriores
+COMPACTACION = 0.5                   # el prefijo cae a menos de la mitad
+DIA_LIMPIO = 70                      # puntuación diaria que mantiene la racha
+XP_PROMPT, XP_SESION = 10, 25
+
+# Texto inyectado por el cliente, no escrito por el programador
+INYECTADO = ("<local-command", "<task-notification", "<system-reminder", "<bash-", "<ide_",
+             "[Request interrupted", "<user-memory", "Caveat:")
+
+
+def tok(chars):
+    return round(chars / CHARS_POR_TOKEN)
+
+
+def familia(nombre):
+    """mcp__servidor__herramienta -> 'MCP servidor'; el resto se queda igual."""
+    if nombre.startswith("mcp__"):
+        return "MCP " + nombre.split("__")[1]
+    return nombre
+
+
+def prompt_humano(d):
+    """(caracteres, comando) si el mensaje lo escribió el programador; None si no."""
+    if d.get("isMeta") or d.get("isCompactSummary") or d.get("isSidechain"):
+        return None
+    c = d["message"].get("content")
+    if isinstance(c, str):
+        m = re.match(r"<command-name>(/[^<]+)</command-name>", c)
+        if m:
+            return len(c), m.group(1).strip()
+        return None if c.lstrip().startswith(INYECTADO) else (len(c), None)
+    if not isinstance(c, list) or any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+        return None
+    textos = [b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text"]
+    propios = [t for t in textos if not t.lstrip().startswith(INYECTADO)]
+    return (sum(map(len, propios)), None) if propios else None
+
+
+def leer(proyecto):
+    """Lee todas las sesiones. Devuelve (respuestas, hilos, formas)."""
+    filtro = re.sub(r"[^a-zA-Z0-9]", "-", proyecto).lower()
+    respuestas, hilos, formas = {}, {}, {}
+    for f in sorted(PROYECTOS.rglob("*.jsonl")):
+        rel = f.relative_to(PROYECTOS)
+        if filtro not in rel.parts[0].lower():
+            continue
+        sub = "subagents" in rel.parts
+        h = hilos[str(f)] = {"sesion": rel.parts[1] if sub else f.stem, "sub": sub, "proyecto": rel.parts[0],
+                             "prompts": [], "resultados": [], "formas": [], "lecturas": []}
+        nombres = {}
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for linea in fh:
+                try:
+                    d = json.loads(linea)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                t = d.get("type")
+                if t == "api-request-shape" and isinstance(d.get("shape"), dict):
+                    s = d["shape"]
+                    formas[d.get("shapeHash")] = {
+                        "system": len(json.dumps(s.get("system"), ensure_ascii=False)),
+                        "tools": {x.get("name", "?"): len(json.dumps(x, ensure_ascii=False))
+                                  for x in s.get("tools") or [] if isinstance(x, dict)}}
+                    continue
+                if t == "api-request" and d.get("shapeHash"):
+                    h["formas"].append(d["shapeHash"])
+                    continue
+                try:
+                    ts = diag.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).astimezone()
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                if t == "attachment":
+                    a = d.get("attachment") or {}
+                    # Prompt escrito mientras el agente trabajaba; las notificaciones y las
+                    # devoluciones de subagentes también llegan así, pero con otro origen
+                    if (a.get("type") == "queued_command" and not a.get("isMeta") and not sub
+                            and a.get("commandMode") == "prompt" and not a.get("origin")):
+                        h["prompts"].append((ts, len(str(a.get("prompt") or "")), None))
+                    continue
+                m = d.get("message")
+                if not isinstance(m, dict):
+                    continue
+                bloques = m.get("content")
+                bloques = [b for b in bloques if isinstance(b, dict)] if isinstance(bloques, list) else []
+                if t == "assistant":
+                    for b in bloques:
+                        if b.get("type") == "tool_use":
+                            nombres[b.get("id")] = b.get("name", "?")
+                            if b.get("name") == "Read":
+                                e = b.get("input") or {}
+                                h["lecturas"].append((ts, e.get("file_path"), e.get("offset"), e.get("limit"), e.get("pages")))
+                    if m.get("usage") and m.get("model") != "<synthetic>":
+                        diag.anotar(respuestas, m, d, ts, str(f), h["sesion"], sub, bloques)
+                elif t == "user":
+                    if not sub:
+                        p = prompt_humano(d)
+                        if p:
+                            h["prompts"].append((ts, *p))
+                    for b in bloques:
+                        if b.get("type") == "tool_result":
+                            c = b.get("content") or ""
+                            if isinstance(c, list):
+                                c = "".join(x.get("text", "") for x in c if isinstance(x, dict))
+                            ident = b.get("tool_use_id")
+                            h["resultados"].append((ts, nombres.get(ident, "?"), len(str(c))))
+    for r in respuestas.values():
+        r["proyecto"] = hilos[r["fichero"]]["proyecto"]
+    return list(respuestas.values()), hilos, formas
+
+
+def preparar(resp, hilos):
+    """Ordena cada hilo, detecta compactaciones y asigna peticiones y resultados a prompts."""
+    for r in resp:
+        lec = r["lectura"] / r["cr"] if r["cr"] else None
+        esc = r["entrada"] / (r["inp"] + r["cc"]) if r["inp"] + r["cc"] else 0
+        r["p_escr"], r["p_lect"] = esc, lec if lec is not None else esc
+    por_fichero = defaultdict(list)
+    for r in resp:
+        por_fichero[r["fichero"]].append(r)
+    sesiones = {}
+    for fichero, h in hilos.items():
+        reqs = h["reqs"] = sorted(por_fichero.get(fichero, []), key=lambda r: r["ts"])
+        # Tramos entre compactaciones: el prefijo cae a menos de la mitad
+        h["alturas"], tramo = [], 0
+        for i, r in enumerate(reqs):
+            if i and r["prefijo"] < reqs[i - 1]["prefijo"] * COMPACTACION:
+                tramo += 1
+                h["alturas"].append(("compactación", reqs[i - 1]["ts"], reqs[i - 1]["prefijo"]))
+            r["tramo"] = tramo
+        if reqs:
+            h["alturas"].append(("cierre", reqs[-1]["ts"], reqs[-1]["prefijo"]))
+        if not h["sub"]:
+            sesiones[h["sesion"]] = h
+    # Cada resultado de herramienta entra en la siguiente petición y se reenvía hasta la compactación
+    for h in hilos.values():
+        reqs, marcas = h["reqs"], [r["ts"] for r in h["reqs"]]
+        h["cargas"] = []
+        for ts, nombre, chars in h["resultados"]:
+            k = bisect_right(marcas, ts)
+            if k >= len(reqs):
+                continue
+            seg = [r for r in reqs[k:] if r["tramo"] == reqs[k]["tramo"]]
+            t = tok(chars)
+            usd = t * seg[0]["p_escr"] + t * sum(r["p_lect"] for r in seg[1:])
+            h["cargas"].append({"ts": ts, "herramienta": familia(nombre), "chars": chars, "tokens": t,
+                                "reenvios": len(seg), "usd": usd, "proyecto": h["proyecto"]})
+    # Peticiones (también de subagentes) del prompt más reciente de su sesión
+    prompts = []
+    for s, h in sesiones.items():
+        h["prompts"].sort()
+        h["lista"] = [{"sesion": s, "proyecto": h["proyecto"], "ts": ts, "chars": ch, "comando": cmd, "reqs": [], "sub": []}
+                      for ts, ch, cmd in h["prompts"]]
+        prompts += h["lista"]
+    for h in hilos.values():
+        dueña = sesiones.get(h["sesion"])
+        if not dueña or not dueña["lista"]:
+            continue
+        marcas = [p["ts"] for p in dueña["lista"]]
+        for r in h["reqs"]:
+            i = bisect_right(marcas, r["ts"]) - 1
+            if i >= 0:
+                dueña["lista"][i]["sub" if h["sub"] else "reqs"].append(r)
+    prompts = [p for p in prompts if p["reqs"] or p["sub"]]
+    for p in prompts:
+        todas = p["reqs"] + p["sub"]
+        p["peticiones"] = len(todas)
+        p["usd"] = sum(r["usd"] for r in todas)
+        p["bola"] = p["peticiones"] >= BOLA_DE_NIEVE
+        if p["reqs"]:
+            p["ini"], p["fin"] = p["reqs"][0]["prefijo"], p["reqs"][-1]["prefijo"]
+        else:
+            p["ini"] = p["fin"] = 0
+        p["limpio"] = not p["bola"] and p["fin"] <= CONTEXTO_ALTO
+        p["herramientas"] = Counter(familia(n) for r in todas for n in r["tools"].values())
+    return sesiones, prompts
+
+
+# --- Puntuación ---
+
+def puntuar(reqs, prompts, cargas, alturas):
+    """0-100. 35 % peticiones bajo 150.000 tokens, 30 % prompts sin bola de nieve,
+    20 % saltos (cierres y compactaciones) bajo 150.000, 15 % salidas de herramientas contenidas."""
+    if not reqs:
+        return None
+    a = 1 - sum(r["prefijo"] > CONTEXTO_ALTO for r in reqs) / len(reqs)
+    b = 1 - sum(p["bola"] for p in prompts) / len(prompts) if prompts else 1
+    c = 1 - sum(x[2] > CONTEXTO_ALTO for x in alturas) / len(alturas) if alturas else 1
+    total = sum(x["chars"] for x in cargas)
+    d = 1 - sum(x["chars"] for x in cargas if x["chars"] > SALIDA_GRANDE) / total if total else 1
+    return round(100 * (0.35 * a + 0.30 * b + 0.20 * c + 0.15 * d))
+
+
+def por_dia(sesiones, prompts):
+    """Puntuación de cada día con actividad: media de sus sesiones ponderada por peticiones."""
+    dias = defaultdict(list)
+    for s, h in sesiones.items():
+        for dia in sorted({r["ts"].date() for r in h["reqs"]}):
+            reqs = [r for r in h["reqs"] if r["ts"].date() == dia]
+            ps = [p for p in prompts if p["sesion"] == s and p["ts"].date() == dia]
+            cs = [x for x in h["cargas"] if x["ts"].date() == dia]
+            al = [x for x in h["alturas"] if x[1].date() == dia]
+            dias[dia].append((puntuar(reqs, ps, cs, al), len(reqs)))
+    return {d: round(sum(p * n for p, n in v) / sum(n for _, n in v)) for d, v in sorted(dias.items())}
+
+
+def rachas(puntos):
+    """Días seguidos con actividad y puntuación >= DIA_LIMPIO. Los días sin uso no rompen la racha."""
+    actual = mejor = 0
+    for p in puntos.values():
+        actual = actual + 1 if p >= DIA_LIMPIO else 0
+        mejor = max(mejor, actual)
+    return actual, mejor
+
+
+def nivel(xp):
+    """El nivel n empieza en 50·n·(n−1) XP: 0, 100, 300, 600, 1.000..."""
+    n = 1
+    while 50 * (n + 1) * n <= xp:
+        n += 1
+    return n, 50 * n * (n - 1), 50 * (n + 1) * n
+
+
+# --- Paneles ---
+
+def peso_muerto(sesiones, formas, corte):
+    filas = []
+    for s, h in sesiones.items():
+        if not h["reqs"]:
+            continue
+        r0 = h["reqs"][0]
+        prompt = tok(h["prompts"][0][1]) if h["prompts"] and h["prompts"][0][0] <= r0["ts"] else 0
+        fijo = max(r0["prefijo"] - prompt, 0)
+        forma = formas.get(h["formas"][0]) if h["formas"] else None
+        comp = None
+        if forma:
+            mcp = sum(v for k, v in forma["tools"].items() if k.startswith("mcp__"))
+            comp = {"system_prompt": tok(forma["system"]),
+                    "herramientas": tok(sum(forma["tools"].values()) - mcp), "mcp": tok(mcp)}
+            comp["instrucciones_skills_y_otros"] = max(fijo - sum(comp.values()), 0)
+        prefijos = sum(r["prefijo"] for r in h["reqs"])
+        usd = sum((r["entrada"] + r["lectura"]) * min(fijo, r["prefijo"]) / r["prefijo"]
+                  for r in h["reqs"] if r["prefijo"])
+        filas.append({"sesion": s, "inicio": r0["ts"], "fijo": fijo, "componentes": comp,
+                      "herramientas": set(forma["tools"]) if forma else None,
+                      "pct_contexto": pct(sum(min(fijo, r["prefijo"]) for r in h["reqs"]), prefijos),
+                      "usd": usd, "usd_total": sum(r["usd"] for r in h["reqs"])})
+    filas.sort(key=lambda x: x["inicio"])
+    alertas = []
+    for i, x in enumerate(filas):
+        previas = filas[max(0, i - 5):i]
+        if not previas or x["inicio"].date() < corte:
+            continue
+        ref = median(p["fijo"] for p in previas)
+        if x["fijo"] - ref < SALTO_PESO_FIJO:
+            continue
+        a = {"sesion": x["sesion"][:8], "fecha": x["inicio"].strftime("%Y-%m-%d %H:%M"),
+             "fijo": x["fijo"], "referencia": round(ref), "delta": round(x["fijo"] - ref), "nuevas": [], "quitadas": []}
+        ant = previas[-1]
+        if x["herramientas"] is not None and ant["herramientas"] is not None:
+            a["nuevas"] = sorted(Counter(familia(n) for n in x["herramientas"] - ant["herramientas"]).items())
+            a["quitadas"] = sorted(Counter(familia(n) for n in ant["herramientas"] - x["herramientas"]).items())
+        if x["componentes"] and ant["componentes"]:
+            a["cambios_tokens"] = {k: v - ant["componentes"][k] for k, v in x["componentes"].items()
+                                   if abs(v - ant["componentes"][k]) >= 500}
+        alertas.append(a)
+    periodo = [x for x in filas if x["inicio"].date() >= corte]
+    con_comp = [x["componentes"] for x in periodo if x["componentes"]]
+    dias = defaultdict(list)
+    for x in periodo:
+        dias[x["inicio"].date().isoformat()].append(x["fijo"])
+    usd = sum(x["usd"] for x in periodo)
+    return {
+        "decide": "programador (MCP, skills, CLAUDE.md, plugins)",
+        "sesiones": len(periodo),
+        "peso_fijo_mediano": round(median(x["fijo"] for x in periodo)) if periodo else 0,
+        "desglose_mediano_estimado": {k: round(median(c[k] for c in con_comp)) for k in con_comp[0]} if con_comp else None,
+        "pct_contexto_reenviado_fijo": round(median(x["pct_contexto"] for x in periodo), 1) if periodo else 0,
+        "usd_peso_fijo": round(usd, 2),
+        "pct_del_coste": pct(usd, sum(x["usd_total"] for x in periodo)),
+        "por_dia": [{"dia": k, "peso_fijo_mediano": round(median(v))} for k, v in sorted(dias.items())],
+        "alertas": alertas,
+    }
+
+
+def bolas_de_nieve(prompts):
+    if not prompts:
+        return None
+    n = sorted(p["peticiones"] for p in prompts)
+
+    def tipo(p):
+        if p["comando"]:
+            return "comando /"
+        return "corto (<200 car.)" if p["chars"] < 200 else "medio (200-1.000)" if p["chars"] <= 1000 else "largo (>1.000)"
+    tipos = defaultdict(list)
+    for p in prompts:
+        tipos[tipo(p)].append(p)
+    return {
+        "decide": "ambos: el prompt es del programador, el bucle de exploración del agente",
+        "umbral_peticiones": BOLA_DE_NIEVE,
+        "prompts": len(prompts),
+        "peticiones_por_prompt_mediana": median(n),
+        "peticiones_por_prompt_p90": n[min(len(n) - 1, int(len(n) * 0.9))],
+        "bolas_de_nieve": sum(p["bola"] for p in prompts),
+        "pct_coste_en_bolas": pct(sum(p["usd"] for p in prompts if p["bola"]), sum(p["usd"] for p in prompts)),
+        "por_tipo_de_prompt": [
+            {"tipo": k, "prompts": len(v), "peticiones_mediana": median(p["peticiones"] for p in v),
+             "pct_bolas": pct(sum(p["bola"] for p in v), len(v)), "usd_medio": round(sum(p["usd"] for p in v) / len(v), 3)}
+            for k, v in sorted(tipos.items(), key=lambda kv: -len(kv[1]))],
+        "peores": [
+            {"sesion": p["sesion"][:8], "hora": p["ts"].strftime("%Y-%m-%d %H:%M"), "peticiones": len(p["reqs"]),
+             "peticiones_subagentes": len(p["sub"]), "usd": round(p["usd"], 2),
+             "crecimiento_contexto": p["fin"] - p["ini"], "caracteres_prompt": p["chars"], "comando": p["comando"],
+             "herramientas": dict(p["herramientas"].most_common(3))}
+            for p in sorted(prompts, key=lambda p: -p["usd"])[:5] if p["bola"]],
+    }
+
+
+def herramientas(hilos, corte):
+    cargas = [x for h in hilos.values() for x in h["cargas"] if x["ts"].date() >= corte]
+    lecturas = defaultdict(list)
+    for h in hilos.values():
+        for x in h["lecturas"]:
+            if x[0].date() >= corte:
+                lecturas[h["proyecto"]].append(x[1:])
+    proyectos = defaultdict(list)
+    for x in cargas:
+        proyectos[x["proyecto"]].append(x)
+    salida = []
+    for p, v in sorted(proyectos.items(), key=lambda kv: -sum(x["usd"] for x in kv[1])):
+        tk, usd, veces, reenv = Counter(), Counter(), Counter(), defaultdict(list)
+        for x in v:
+            tk[x["herramienta"]] += x["tokens"]
+            usd[x["herramienta"]] += x["usd"]
+            veces[x["herramienta"]] += 1
+            reenv[x["herramienta"]].append(x["reenvios"])
+        rep = Counter(lecturas[p])
+        salida.append({
+            # Sin el prefijo -home-<usuario>-: la carpeta no permite recuperar la ruta exacta
+            "proyecto": re.sub(r"^-home-[^-]+-", "", p),
+            "usd_estimado": round(sum(usd.values()), 2),
+            "herramientas": [
+                {"herramienta": k, "llamadas": veces[k], "tokens_estimados": tk[k], "pct_tokens": pct(tk[k], sum(tk.values())),
+                 "reenvios_mediana": median(reenv[k]), "usd_estimado": round(usd[k], 2)}
+                for k, _ in usd.most_common(6)],
+            "salidas_grandes": sum(x["chars"] > SALIDA_GRANDE for x in v),
+            "lecturas_read": len(lecturas[p]), "relecturas": sum(n - 1 for n in rep.values()),
+            "mas_releidos": [{"fichero": Path(k[0] or "?").name, "veces": n} for k, n in rep.most_common(3) if n > 1],
+        })
+    return {"decide": "agente (y las reglas del CLAUDE.md del programador)", "proyectos": salida}
+
+
+def higiene(sesiones, hilos, prompts, corte):
+    filas = []
+    for s, h in sesiones.items():
+        reqs = [r for r in h["reqs"] if r["ts"].date() >= corte]
+        if not reqs:
+            continue
+        subs = [r for x in hilos.values() if x["sub"] and x["sesion"] == s for r in x["reqs"] if r["ts"].date() >= corte]
+        ps = [p for p in prompts if p["sesion"] == s and p["ts"].date() >= corte]
+        al = [x for x in h["alturas"] if x[1].date() >= corte]
+        cs = [x for x in h["cargas"] if x["ts"].date() >= corte]
+        usd_p, usd_s = sum(r["usd"] for r in reqs), sum(r["usd"] for r in subs)
+        modelo = Counter(r["modelo"] for r in reqs).most_common(1)[0][0]
+        filas.append({"sesion": s[:8], "inicio": reqs[0]["ts"].strftime("%Y-%m-%d %H:%M"), "prompts": len(ps),
+                      "pico": max(r["prefijo"] for r in reqs), "saltos": [{"tipo": t, "altura": a} for t, _, a in al],
+                      "pct_peticiones_subagentes": pct(len(subs), len(subs) + len(reqs)),
+                      "pct_coste_subagentes": pct(usd_s, usd_s + usd_p),
+                      "peticiones_sub_otro_modelo": sum(r["modelo"] != modelo for r in subs),
+                      "crecimiento_por_prompt": round(median(p["fin"] - p["ini"] for p in ps)) if ps else 0,
+                      "puntuacion": puntuar(reqs, ps, cs, al), "usd": round(usd_p + usd_s, 2)})
+    saltos = [x["altura"] for f in filas for x in f["saltos"]]
+    subs_modelos = Counter(r["modelo"] for h in hilos.values() if h["sub"] for r in h["reqs"] if r["ts"].date() >= corte)
+    todas = sum(len([r for r in h["reqs"] if r["ts"].date() >= corte]) for h in hilos.values())
+    return {
+        "decide": "programador (/clear, /compact) y agente (subagentes)",
+        "umbral_tokens": CONTEXTO_ALTO,
+        "saltos": len(saltos),
+        "pct_saltos_bajo_umbral": pct(sum(a <= CONTEXTO_ALTO for a in saltos), len(saltos)),
+        "altura_mediana_salto": round(median(saltos)) if saltos else 0,
+        "pct_peticiones_en_subagentes": pct(sum(subs_modelos.values()), todas),
+        "modelos_subagentes": dict(subs_modelos.most_common()),
+        "sesiones": sorted(filas, key=lambda f: -f["usd"]),
+    }
+
+
+def logros(pm, bn, he, hg, sesiones):
+    def l(nombre, ok, como):
+        return {"logro": nombre, "conseguido": bool(ok), "como": como}
+    prin = Counter()
+    for h in sesiones.values():
+        for r in h["reqs"]:
+            prin[r["modelo"]] += 1
+    principal = prin.most_common(1)[0][0] if prin else ""
+    baratos = sum(v for k, v in hg["modelos_subagentes"].items() if k != principal)
+    read = sum(p["lecturas_read"] for p in he["proyectos"])
+    return [
+        l("Salto de rana", hg["saltos"] >= 3 and hg["pct_saltos_bajo_umbral"] == 100,
+          f"cerrar o compactar siempre por debajo de {num(CONTEXTO_ALTO)} tokens (mín. 3 sesiones)"),
+        l("Francotirador", bn and bn["prompts"] >= 10 and bn["peticiones_por_prompt_mediana"] <= 5,
+          "mediana de 5 peticiones o menos por prompt (mín. 10 prompts)"),
+        l("Sin bolas de nieve", bn and bn["prompts"] >= 10 and bn["bolas_de_nieve"] == 0,
+          f"ningún prompt con {BOLA_DE_NIEVE} peticiones o más (mín. 10 prompts)"),
+        l("Equipaje ligero", pm["sesiones"] and pm["peso_fijo_mediano"] < 20_000,
+          "peso fijo mediano por debajo de 20.000 tokens"),
+        l("Delegador", hg["pct_peticiones_en_subagentes"] >= 15 and baratos > 0,
+          "15 % de las peticiones en subagentes, alguno con un modelo distinto del principal"),
+        l("Sin relecturas", read >= 20 and sum(p["relecturas"] for p in he["proyectos"]) == 0,
+          "ninguna relectura del mismo tramo con Read (mín. 20 lecturas)"),
+        l("Salidas contenidas", he["proyectos"] and sum(p["salidas_grandes"] for p in he["proyectos"]) == 0,
+          f"ningún resultado de herramienta de más de {num(SALIDA_GRANDE)} caracteres"),
+    ]
+
+
+# --- Salida ---
+
+def imprimir(inf):
+    color = sys.stdout.isatty()
+    c = (lambda cod, s: f"\033[{cod}m{s}\033[0m") if color else (lambda cod, s: s)
+    titulo = lambda s: print("\n" + c("1", s))
+    nota = lambda p: c("32" if p >= DIA_LIMPIO else "33" if p >= 50 else "31", p)
+    g = inf["juego"]
+    titulo(f"Nivel {g['nivel']}  ·  {num(g['xp'])} XP  ·  racha {g['racha_actual']} días (mejor {g['racha_mejor']})")
+    lleno = int(20 * (g["xp"] - g["xp_nivel"]) / (g["xp_siguiente"] - g["xp_nivel"]))
+    print(f"  [{'█' * lleno}{'·' * (20 - lleno)}] {num(g['xp_siguiente'] - g['xp'])} XP para el nivel {g['nivel'] + 1}")
+    print(f"  +{XP_PROMPT} XP por prompt limpio (menos de {BOLA_DE_NIEVE} peticiones y contexto final ≤ "
+          f"{num(CONTEXTO_ALTO)}); +{XP_SESION} por sesión de 3+ prompts cerrada o compactada bajo el umbral")
+    print("  Puntuación diaria (0-100; la racha sigue desde " + str(DIA_LIMPIO) + "): " +
+          "  ".join(f"{d[5:]} {nota(p)}" for d, p in list(g["puntuacion_por_dia"].items())[-10:]))
+
+    p = inf["peso_muerto"]
+    titulo("1. Peso muerto  ·  decide el programador")
+    print(f"  Peso fijo mediano al arrancar: {num(p['peso_fijo_mediano'])} tokens en {p['sesiones']} sesiones")
+    if p["desglose_mediano_estimado"]:
+        print("    ≈ " + ", ".join(f"{k.replace('_', ' ')} {num(v)}" for k, v in p["desglose_mediano_estimado"].items()))
+    print(f"  Es el {dec(p['pct_contexto_reenviado_fijo'], 1)} % del contexto reenviado (mediana por sesión) "
+          f"y ≈ {dec(p['usd_peso_fijo'])} $ ({dec(p['pct_del_coste'], 1)} % del coste)")
+    print("  Por día: " + "  ".join(f"{x['dia'][5:]} {num(x['peso_fijo_mediano'])}" for x in p["por_dia"]))
+    for a in p["alertas"]:
+        print(c("33", f"  ⚠ {a['fecha']} {a['sesion']}: +{num(a['delta'])} tokens fijos ({num(a['fijo'])} frente a "
+                      f"{num(a['referencia'])})"))
+        if a["nuevas"]:
+            print("      nuevas: " + ", ".join(f"{k}×{v}" for k, v in a["nuevas"]))
+        if a["quitadas"]:
+            print("      quitadas: " + ", ".join(f"{k}×{v}" for k, v in a["quitadas"]))
+        if a.get("cambios_tokens"):
+            print("      ≈ " + ", ".join(f"{k.replace('_', ' ')} {v:+,}".replace(",", ".") for k, v in a["cambios_tokens"].items()))
+
+    b = inf["bolas_de_nieve"]
+    titulo("2. Bolas de nieve  ·  el prompt es tuyo, el bucle del agente")
+    if b:
+        print(f"  {b['prompts']} prompts. Peticiones por prompt: mediana {dec(b['peticiones_por_prompt_mediana'], 1)}, "
+              f"p90 {b['peticiones_por_prompt_p90']}. Bolas de nieve (≥ {BOLA_DE_NIEVE}): {b['bolas_de_nieve']}, "
+              f"{dec(b['pct_coste_en_bolas'], 1)} % del coste")
+        for x in b["por_tipo_de_prompt"]:
+            print(f"    {x['tipo']:20}{x['prompts']:>5} prompts  mediana {dec(x['peticiones_mediana'], 1):>5} pet.  "
+                  f"{dec(x['pct_bolas'], 1):>5} % bolas  {dec(x['usd_medio'], 3)} $/prompt")
+        for x in b["peores"]:
+            h = ", ".join(f"{k}×{v}" for k, v in x["herramientas"].items())
+            print(c("31" if x["peticiones"] + x["peticiones_subagentes"] >= 2 * BOLA_DE_NIEVE else "33",
+                    f"  ● {x['sesion']} {x['hora']}  {x['peticiones']} pet. (+{x['peticiones_subagentes']} sub.)  "
+                    f"{dec(x['usd'])} $  +{num(x['crecimiento_contexto'])} tokens  "
+                    f"{x['comando'] or str(x['caracteres_prompt']) + ' car.'}  {h}"))
+    else:
+        print("  Sin prompts en el periodo.")
+
+    t = inf["herramientas"]
+    titulo("3. Herramientas que llenan el contexto  ·  decide el agente (o tu CLAUDE.md)")
+    for x in t["proyectos"][:4]:
+        print(f"  {x['proyecto']}  ≈ {dec(x['usd_estimado'])} $  ·  {x['salidas_grandes']} salidas grandes  ·  "
+              f"{x['relecturas']} relecturas de {x['lecturas_read']}" +
+              (" (" + ", ".join(f"{y['fichero']}×{y['veces']}" for y in x["mas_releidos"]) + ")" if x["mas_releidos"] else ""))
+        for y in x["herramientas"]:
+            barra = "█" * round(y["pct_tokens"] / 5)
+            print(f"    {y['herramienta']:24}{y['llamadas']:>5} llam.  {num(y['tokens_estimados']):>9} tok. "
+                  f"{dec(y['pct_tokens'], 1):>5} % {barra:20} reenviados {dec(y['reenvios_mediana'], 0):>3}×  "
+                  f"≈ {dec(y['usd_estimado'])} $")
+
+    h = inf["higiene"]
+    titulo("4. Higiene de contexto  ·  decides tú cuándo saltar; el agente, cuánto delega")
+    print(f"  {h['saltos']} cierres o compactaciones; {dec(h['pct_saltos_bajo_umbral'], 1)} % por debajo de "
+          f"{num(h['umbral_tokens'])} tokens; altura mediana {num(h['altura_mediana_salto'])}")
+    print(f"  Subagentes: {dec(h['pct_peticiones_en_subagentes'], 1)} % de las peticiones" +
+          (" (" + ", ".join(f"{k} {v}" for k, v in h["modelos_subagentes"].items()) + ")" if h["modelos_subagentes"] else ""))
+    for x in h["sesiones"][:8]:
+        saltos = " → ".join(f"{'C' if s['tipo'] == 'compactación' else 'fin'} {num(s['altura'])}" for s in x["saltos"])
+        print(f"  {x['sesion']} {x['inicio']}  {nota(x['puntuacion']):>3} pts  {dec(x['usd']):>7} $  "
+              f"{x['prompts']:>3} prompts  pico {num(x['pico']):>7}  sub {dec(x['pct_peticiones_subagentes'], 0):>2} %  {saltos}")
+
+    titulo("Logros del periodo")
+    for x in inf["logros"]:
+        print(f"  {c('32', '★') if x['conseguido'] else '☆'} {x['logro']:20} {x['como']}")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Indicadores de buenas prácticas con Claude Code: peso muerto, bolas de nieve, "
+                    "herramientas e higiene de contexto, con nivel, racha y logros.",
+        epilog="Los desgloses por componente y herramienta son estimaciones (≈ 3,3 caracteres por token). "
+               "Que un prompt o una herramienta causara el gasto es una inferencia.")
+    ap.add_argument("--since-days", type=int, default=7, metavar="N", help="paneles de los últimos N días (por defecto: 7)")
+    ap.add_argument("--project", default="", metavar="NOMBRE", help="solo ese proyecto (subcadena del directorio)")
+    ap.add_argument("--json", action="store_true", help="salida JSON")
+    args = ap.parse_args()
+    if args.since_days < 1:
+        ap.error("--since-days debe ser 1 o más")
+    if not PROYECTOS.is_dir():
+        sys.exit(f"No existe el directorio: {PROYECTOS}")
+
+    resp, hilos, formas = leer(args.project)
+    if not resp:
+        print("No hay sesiones con esos filtros.", file=sys.stderr)
+        return
+    diag.poner_costes(resp)
+    sesiones, prompts = preparar(resp, hilos)
+    corte = date.today() - timedelta(days=args.since_days - 1)
+
+    # Nivel y racha: todo el historial; paneles: solo el periodo
+    puntos = por_dia(sesiones, prompts)
+    xp = XP_PROMPT * sum(p["limpio"] for p in prompts) + XP_SESION * sum(
+        1 for s, h in sesiones.items() if h["alturas"] and sum(p["sesion"] == s for p in prompts) >= 3
+        and all(a[2] <= CONTEXTO_ALTO for a in h["alturas"]))
+    n, desde, hasta = nivel(xp)
+    actual, mejor = rachas(puntos)
+    del_periodo = [p for p in prompts if p["ts"].date() >= corte]
+    pm = peso_muerto(sesiones, formas, corte)
+    bn = bolas_de_nieve(del_periodo)
+    he = herramientas(hilos, corte)
+    hg = higiene(sesiones, hilos, prompts, corte)
+    sesiones_periodo = {s: {"reqs": [r for r in h["reqs"] if r["ts"].date() >= corte]} for s, h in sesiones.items()}
+    inf = {
+        "periodo": f"{corte} a {date.today()}",
+        "juego": {"nivel": n, "xp": xp, "xp_nivel": desde, "xp_siguiente": hasta,
+                  "racha_actual": actual, "racha_mejor": mejor,
+                  "puntuacion_por_dia": {d.isoformat(): p for d, p in puntos.items()}},
+        "peso_muerto": pm, "bolas_de_nieve": bn, "herramientas": he, "higiene": hg,
+        "logros": logros(pm, bn, he, hg, sesiones_periodo),
+    }
+    if args.json:
+        print(json.dumps(inf, ensure_ascii=False, indent=2, default=str))
+    else:
+        imprimir(inf)
+
+
+if __name__ == "__main__":
+    main()
